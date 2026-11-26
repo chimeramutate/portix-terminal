@@ -3,3 +3,4 @@
 pub mod reply;
 pub mod paste;
 pub mod keys;
+pub mod session;
