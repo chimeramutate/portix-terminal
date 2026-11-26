@@ -38,6 +38,11 @@ pub const MIN_COLUMNS: usize = 2;
 /// Minimum number of visible lines.
 pub const MIN_SCREEN_LINES: usize = 1;
 
+/// Dimensions as `(columns, lines)`, raised to the supported minimum.
+fn clamp_size<D: Dimensions>(size: &D) -> (usize, usize) {
+    (cmp::max(size.columns(), MIN_COLUMNS), cmp::max(size.screen_lines(), MIN_SCREEN_LINES))
+}
+
 /// Max size of the window title stack.
 const TITLE_STACK_MAX_DEPTH: usize = 4096;
 
@@ -408,8 +413,7 @@ impl<T> Term<T> {
     }
 
     pub fn new<D: Dimensions>(config: Config, dimensions: &D, event_proxy: T) -> Term<T> {
-        let num_cols = dimensions.columns();
-        let num_lines = dimensions.screen_lines();
+        let (num_cols, num_lines) = clamp_size(dimensions);
 
         let history_size = config.scrolling_history;
         let grid = Grid::new(num_lines, num_cols, history_size);
@@ -656,8 +660,7 @@ impl<T> Term<T> {
         let old_cols = self.columns();
         let old_lines = self.screen_lines();
 
-        let num_cols = cmp::max(size.columns(), MIN_COLUMNS);
-        let num_lines = cmp::max(size.screen_lines(), MIN_SCREEN_LINES);
+        let (num_cols, num_lines) = clamp_size(&size);
 
         if old_cols == num_cols && old_lines == num_lines {
             debug!("Term::resize dimensions unchanged");

@@ -15,6 +15,9 @@ pub fn config() -> Config {
     Config { scrolling_history: SCROLLBACK, osc52: Osc52::Disabled, ..Default::default() }
 }
 
+/// `PtyWrite` passes through only because every upstream `PtyWrite` site is
+/// fixed-format (numbers only). Any upstream merge that adds a `PtyWrite` must
+/// be audited.
 pub fn reply_for(event: &Event, size: WindowSize) -> Option<String> {
     match event {
         Event::PtyWrite(s) => Some(s.clone()),
@@ -76,5 +79,7 @@ mod tests {
         assert_eq!(ansi_rgb(232), Rgb { r: 8, g: 8, b: 8 });
         assert_eq!(ansi_rgb(255), Rgb { r: 238, g: 238, b: 238 });
         assert_eq!(ansi_rgb(256), Rgb { r: 0xd8, g: 0xde, b: 0xe9 });
+        assert_eq!(ansi_rgb(257), Rgb { r: 0x1e, g: 0x22, b: 0x30 });
+        assert_eq!(ansi_rgb(258), ansi_rgb(256));
     }
 }

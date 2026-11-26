@@ -101,7 +101,7 @@ fn scrollback_is_capped() {
     for _ in 0..20_000 {
         p.advance(&mut term, b"x\r\n");
     }
-    assert!(term.grid().history_size() <= SCROLLBACK);
+    assert_eq!(term.grid().history_size(), SCROLLBACK);
 }
 
 #[test]
@@ -136,4 +136,11 @@ fn resize_to_one_column_with_wide_char_terminates() {
     term.resize(TermSize::new(1, 24));
     assert_eq!(term.columns(), MIN_COLUMNS);
     term.resize(TermSize::new(80, 24));
+}
+
+#[test]
+fn new_with_one_column_and_wide_char_does_not_panic() {
+    let (mut term, _) = term_with_recorder(1, 24);
+    assert_eq!(term.columns(), MIN_COLUMNS);
+    feed(&mut term, "漢".as_bytes());
 }
