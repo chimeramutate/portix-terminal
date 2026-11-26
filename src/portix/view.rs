@@ -1,0 +1,433 @@
+#![forbid(unsafe_code)]
+//! gpui view of a terminal session. Owns the `Session`: dropping the view
+//! kills the child's process group.
+
+use std::io;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
+
+use portix_ui::{self as ui, gpui};
+use gpui::{
+    App, ClipboardItem, Context, FocusHandle, Focusable, Font, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, StyledText, Task, TextRun,
+    Window, canvas, div, font, prelude::*, px, rgb,
+};
+
+use crate::event::Event;
+use crate::grid::{Dimensions, Scroll};
+use crate::index::{Column, Side};
+use crate::portix::keys::key_bytes;
+use crate::portix::paste::{Paste, paste};
+use crate::portix::reply::ansi_rgb;
+use crate::portix::session::{Session, clamp_size};
+use crate::selection::{Selection, SelectionType};
+use crate::term::cell::Flags;
+use crate::term::{TermMode, viewport_to_point};
+use crate::vte::ansi::{Color, CursorShape, Rgb};
+
+const FONT: &str = "Menlo";
+
+/// Joins one row of cells into a string plus `(byte len, fg, bg)` runs,
+/// dropping wide-char spacer cells and merging same-styled neighbors.
+pub fn render_line(cells: &[(char, Flags, Hsla, Hsla)]) -> (String, Vec<(usize, Hsla, Hsla)>) {
+    let mut text = String::new();
+    let mut runs: Vec<(usize, Hsla, Hsla)> = Vec::new();
+    for &(c, flags, fg, bg) in cells {
+        if flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        text.push(c);
+        match runs.last_mut() {
+            Some((len, f, b)) if *f == fg && *b == bg => *len += c.len_utf8(),
+            _ => runs.push((c.len_utf8(), fg, bg)),
+        }
+    }
+    (text, runs)
+}
+
+fn hsla(c: Rgb) -> Hsla {
+    rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32).into()
+}
+
+fn color(c: Color) -> Hsla {
+    hsla(match c {
+        Color::Named(n) => ansi_rgb(n as usize),
+        Color::Indexed(i) => ansi_rgb(i as usize),
+        Color::Spec(rgb) => rgb,
+    })
+}
+
+/// First 3 lines with control characters stripped, for the paste preview.
+fn preview(text: &str) -> Vec<String> {
+    text.split(['\r', '\n'])
+        .take(3)
+        .map(|l| l.chars().filter(|c| !c.is_control()).collect())
+        .collect()
+}
+
+pub struct TerminalView {
+    session: Session,
+    focus: FocusHandle,
+    font: Font,
+    font_size: Pixels,
+    cell_w: Pixels,
+    cell_h: Pixels,
+    size: (usize, usize),
+    /// Window position of the grid's top-left corner, from the last prepaint.
+    origin: Point<Pixels>,
+    scroll_acc: f32,
+    exited: bool,
+    /// Sanitized text of an unbracketed multi-line paste awaiting confirmation.
+    pending_paste: Option<String>,
+    _pump: Task<()>,
+}
+
+impl TerminalView {
+    pub fn new(
+        program: &str,
+        args: &[String],
+        font_size: f32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> io::Result<Self> {
+        let (cols, lines) = (80, 24);
+        let (session, rx) = Session::spawn(program, args, cols, lines)?;
+        let font = font(FONT);
+        let font_size = px(font_size);
+        let ts = window.text_system();
+        let id = ts.resolve_font(&font);
+        let cell_w = ts.advance(id, font_size, 'm').map(|s| s.width).unwrap_or(font_size * 0.6);
+        let cell_h = (ts.ascent(id, font_size) + ts.descent(id, font_size).abs()).ceil();
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        Ok(Self {
+            session,
+            focus,
+            font,
+            font_size,
+            cell_w,
+            cell_h,
+            size: (cols, lines),
+            origin: Point::default(),
+            scroll_acc: 0.,
+            exited: false,
+            pending_paste: None,
+            _pump: Self::pump(rx, cx),
+        })
+    }
+
+    pub fn exited(&self) -> bool {
+        self.exited
+    }
+
+    /// Drains PTY events and repaints at most once per wake. Replies are
+    /// already written by the session's `Proxy`.
+    // ponytail: 8ms polling even when idle; switch to an async channel if wakeups matter.
+    fn pump(rx: Receiver<Event>, cx: &mut Context<'_, Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                let (mut dirty, mut exit, mut closed) = (false, false, false);
+                loop {
+                    match rx.try_recv() {
+                        Ok(Event::Wakeup) => dirty = true,
+                        Ok(Event::ChildExit(_)) => exit = true,
+                        Ok(_) => {},
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        },
+                    }
+                }
+                if dirty || exit {
+                    let alive = this.update(cx, |v, cx| {
+                        v.exited |= exit;
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+                if closed {
+                    return;
+                }
+            }
+        })
+    }
+
+    fn mode(&self) -> TermMode {
+        *self.session.term().lock().mode()
+    }
+
+    fn send(&mut self, bytes: Vec<u8>) {
+        let mut term = self.session.term().lock();
+        term.scroll_display(Scroll::Bottom);
+        term.selection = None;
+        drop(term);
+        self.session.write(bytes);
+    }
+
+    fn paste_text(&mut self, text: &str, confirmed: bool, cx: &mut Context<'_, Self>) {
+        let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
+        match paste(text, bracketed, confirmed) {
+            Paste::Write(bytes) => {
+                self.pending_paste = None;
+                self.send(bytes);
+            },
+            Paste::Confirm(clean) => self.pending_paste = Some(clean),
+        }
+        cx.notify();
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        if self.pending_paste.is_some() {
+            if ks.key == "escape" {
+                self.pending_paste = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if m.platform {
+            match ks.key.as_str() {
+                "c" => {
+                    if let Some(s) = self.session.term().lock().selection_to_string() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(s));
+                    }
+                },
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        self.paste_text(&text, false, cx);
+                    }
+                },
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl-held keystrokes may arrive without key_char.
+        let single = (ks.key.chars().count() == 1).then_some(ks.key.as_str());
+        let key_char = ks.key_char.as_deref().or(single);
+        let app_cursor = self.mode().contains(TermMode::APP_CURSOR);
+        if let Some(bytes) = key_bytes(&ks.key, key_char, m.control, m.alt, m.shift, app_cursor) {
+            self.send(bytes);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Grid point and cell side under a window position.
+    fn grid_point(&self, pos: Point<Pixels>) -> (crate::index::Point, Side) {
+        let rel = pos - self.origin;
+        let x = (rel.x / self.cell_w).max(0.);
+        let y = (rel.y / self.cell_h).max(0.);
+        let col = (x as usize).min(self.size.0 - 1);
+        let line = (y as usize).min(self.size.1 - 1);
+        let side = if x.fract() < 0.5 { Side::Left } else { Side::Right };
+        let offset = self.session.term().lock().grid().display_offset();
+        (viewport_to_point(offset, crate::index::Point::new(line, Column(col))), side)
+    }
+
+    fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
+        window.focus(&self.focus);
+        let (point, side) = self.grid_point(ev.position);
+        self.session.term().lock().selection = Some(Selection::new(SelectionType::Simple, point, side));
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let (point, side) = self.grid_point(ev.position);
+        if let Some(sel) = self.session.term().lock().selection.as_mut() {
+            sel.update(point, side);
+        }
+        cx.notify();
+    }
+
+    fn scroll(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        self.scroll_acc += ev.delta.pixel_delta(self.cell_h).y / self.cell_h;
+        let lines = self.scroll_acc.trunc();
+        if lines != 0. {
+            self.scroll_acc -= lines;
+            self.session.term().lock().scroll_display(Scroll::Delta(lines as i32));
+            cx.notify();
+        }
+    }
+
+    /// Called from prepaint with the grid's bounds; resizes the PTY on change.
+    fn layout(&mut self, origin: Point<Pixels>, width: Pixels, height: Pixels, cx: &mut Context<'_, Self>) {
+        self.origin = origin;
+        let dims = clamp_size((width / self.cell_w) as usize, (height / self.cell_h) as usize);
+        let size = (dims.columns, dims.screen_lines);
+        if size != self.size {
+            self.size = size;
+            let (w, h) = (f32::from(self.cell_w) as u16, f32::from(self.cell_h) as u16);
+            self.session.resize(size.0, size.1, w, h);
+            cx.notify();
+        }
+    }
+
+    fn lines(&self) -> Vec<StyledText> {
+        let term = self.session.term().lock();
+        let content = term.renderable_content();
+        let cursor = content.cursor;
+        let show_cursor =
+            content.mode.contains(TermMode::SHOW_CURSOR) && cursor.shape != CursorShape::Hidden;
+        let mut rows: Vec<Vec<(char, Flags, Hsla, Hsla)>> = vec![Vec::new(); term.screen_lines()];
+        for item in content.display_iter {
+            let Ok(row) = usize::try_from(item.point.line.0 + content.display_offset as i32) else {
+                continue;
+            };
+            let cell = &item.cell;
+            let (mut fg, mut bg) = (color(cell.fg), color(cell.bg));
+            if cell.flags.contains(Flags::DIM) {
+                fg = fg.opacity(0.7);
+            }
+            if cell.flags.contains(Flags::HIDDEN) {
+                fg = bg;
+            }
+            let selected = content.selection.is_some_and(|s| s.contains(item.point));
+            let at_cursor = show_cursor && item.point == cursor.point;
+            if cell.flags.contains(Flags::INVERSE) ^ selected ^ at_cursor {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if let Some(r) = rows.get_mut(row) {
+                r.push((cell.c, cell.flags, fg, bg));
+            }
+        }
+        rows.iter()
+            .map(|cells| {
+                let (text, runs) = render_line(cells);
+                let runs = runs
+                    .into_iter()
+                    .map(|(len, fg, bg)| TextRun {
+                        len,
+                        font: self.font.clone(),
+                        color: fg,
+                        background_color: Some(bg),
+                        underline: None,
+                        strikethrough: None,
+                    })
+                    .collect();
+                StyledText::new(text).with_runs(runs)
+            })
+            .collect()
+    }
+
+    fn paste_bar(&self, text: &str, window: &Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let p = ui::palette(window);
+        let button = |id: &'static str, label: &'static str, bg: u32, fg: u32| {
+            div().id(id).px_3().py_1().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(label)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(rgb(p.surface))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .text_color(rgb(p.text))
+            .child("Paste multiple lines? They may run as commands.")
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p_2()
+                    .bg(rgb(p.surface_dark))
+                    .text_color(rgb(p.muted))
+                    .children(preview(text)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button("paste-ok", "Paste", p.accent, p.bg).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(text) = this.pending_paste.take() {
+                                this.paste_text(&text, true, cx);
+                            }
+                        },
+                    )))
+                    .child(button("paste-cancel", "Cancel", p.surface_card, p.text).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.pending_paste = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let me = cx.entity();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                me.update(cx, |v, cx| v.layout(bounds.origin, bounds.size.width, bounds.size.height, cx))
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let cell_h = self.cell_h;
+        let grid = div()
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .child(measure)
+            .children(self.lines().into_iter().map(|l| div().h(cell_h).child(l)))
+            .when(self.exited, |d| d.child(div().h(cell_h).child("[process exited]")));
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(ansi_rgb(257)))
+            .text_color(hsla(ansi_rgb(256)))
+            .font_family(FONT)
+            .text_size(self.font_size)
+            .line_height(cell_h)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_scroll_wheel(cx.listener(Self::scroll))
+            .when_some(self.pending_paste.clone(), |d, text| d.child(self.paste_bar(&text, window, cx)))
+            .child(grid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{black, blue, red};
+
+    #[test]
+    fn render_line_skips_wide_spacers() {
+        let (a, b, c) = (red(), black(), blue());
+        let cells = [
+            ('漢', Flags::WIDE_CHAR, a, b),
+            (' ', Flags::WIDE_CHAR_SPACER, a, b),
+            ('x', Flags::empty(), c, b),
+        ];
+        let (text, runs) = render_line(&cells);
+        assert_eq!(text, "漢x");
+        assert_eq!(runs, vec![(3, a, b), (1, c, b)]);
+    }
+
+    #[test]
+    fn preview_is_three_clean_lines() {
+        assert_eq!(preview("a\x1bb\rc\rd\re"), vec!["ab", "c", "d"]);
+    }
+}
