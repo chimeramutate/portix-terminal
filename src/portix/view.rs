@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use portix_ui::{self as ui, gpui};
 use gpui::{
-    App, ClipboardItem, Context, FocusHandle, Focusable, Font, Hsla, KeyDownEvent, MouseButton,
+    App, ClipboardItem, Context, Div, FocusHandle, Focusable, Font, Hsla, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, StyledText, Task, TextRun,
     Window, canvas, div, font, prelude::*, px, rgb,
 };
@@ -27,22 +27,41 @@ use crate::vte::ansi::{Color, CursorShape, Rgb};
 
 const FONT: &str = "Menlo";
 
-/// Joins one row of cells into a string plus `(byte len, fg, bg)` runs,
-/// dropping wide-char spacer cells and merging same-styled neighbors.
-pub fn render_line(cells: &[(char, Flags, Hsla, Hsla)]) -> (String, Vec<(usize, Hsla, Hsla)>) {
-    let mut text = String::new();
-    let mut runs: Vec<(usize, Hsla, Hsla)> = Vec::new();
+/// A piece of a row: ASCII text drawn as one shaped string, or a single
+/// non-ASCII cell boxed to `span` cells so fallback-font glyphs can't shift
+/// the grid.
+#[derive(Debug, PartialEq)]
+pub enum Segment {
+    /// Text plus `(byte len, fg, bg)` runs.
+    Text(String, Vec<(usize, Hsla, Hsla)>),
+    /// Char, span in cells, fg, bg.
+    Cell(char, usize, Hsla, Hsla),
+}
+
+/// Splits one row into segments, dropping wide-char spacer cells and
+/// merging same-styled ASCII neighbors into runs.
+pub fn render_line(cells: &[(char, Flags, Hsla, Hsla)]) -> Vec<Segment> {
+    let mut out = Vec::new();
     for &(c, flags, fg, bg) in cells {
         if flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
+        if !c.is_ascii() {
+            let span = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+            out.push(Segment::Cell(c, span, fg, bg));
+            continue;
+        }
+        if !matches!(out.last(), Some(Segment::Text(..))) {
+            out.push(Segment::Text(String::new(), Vec::new()));
+        }
+        let Some(Segment::Text(text, runs)) = out.last_mut() else { unreachable!() };
         text.push(c);
         match runs.last_mut() {
-            Some((len, f, b)) if *f == fg && *b == bg => *len += c.len_utf8(),
-            _ => runs.push((c.len_utf8(), fg, bg)),
+            Some((len, f, b)) if *f == fg && *b == bg => *len += 1,
+            _ => runs.push((1, fg, bg)),
         }
     }
-    (text, runs)
+    out
 }
 
 fn hsla(c: Rgb) -> Hsla {
@@ -272,7 +291,7 @@ impl TerminalView {
         }
     }
 
-    fn lines(&self) -> Vec<StyledText> {
+    fn lines(&self) -> Vec<Div> {
         let term = self.session.term().lock();
         let content = term.renderable_content();
         let cursor = content.cursor;
@@ -302,19 +321,31 @@ impl TerminalView {
         }
         rows.iter()
             .map(|cells| {
-                let (text, runs) = render_line(cells);
-                let runs = runs
-                    .into_iter()
-                    .map(|(len, fg, bg)| TextRun {
-                        len,
-                        font: self.font.clone(),
-                        color: fg,
-                        background_color: Some(bg),
-                        underline: None,
-                        strikethrough: None,
-                    })
-                    .collect();
-                StyledText::new(text).with_runs(runs)
+                div().flex().flex_none().h(self.cell_h).children(render_line(cells).into_iter().map(
+                    |seg| match seg {
+                        Segment::Text(text, runs) => {
+                            let runs = runs
+                                .into_iter()
+                                .map(|(len, fg, bg)| TextRun {
+                                    len,
+                                    font: self.font.clone(),
+                                    color: fg,
+                                    background_color: Some(bg),
+                                    underline: None,
+                                    strikethrough: None,
+                                })
+                                .collect();
+                            div().flex_none().child(StyledText::new(text).with_runs(runs))
+                        },
+                        Segment::Cell(c, span, fg, bg) => div()
+                            .w(self.cell_w * span as f32)
+                            .flex_none()
+                            .overflow_hidden()
+                            .text_color(fg)
+                            .bg(bg)
+                            .child(c.to_string()),
+                    },
+                ))
             })
             .collect()
     }
@@ -324,7 +355,13 @@ impl TerminalView {
         let button = |id: &'static str, label: &'static str, bg: u32, fg: u32| {
             div().id(id).px_3().py_1().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(label)
         };
+        // Overlay: keeps the grid size (and the shell's winsize) unchanged.
         div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .gap_2()
@@ -387,10 +424,14 @@ impl Render for TerminalView {
             .flex_1()
             .overflow_hidden()
             .child(measure)
-            .children(self.lines().into_iter().map(|l| div().h(cell_h).child(l)))
-            .when(self.exited, |d| d.child(div().h(cell_h).child("[process exited]")));
+            .children(self.lines())
+            .when(self.exited, |d| {
+                let exited = div().absolute().bottom_0().left_0().right_0().h(cell_h);
+                d.child(exited.bg(hsla(ansi_rgb(257))).child("[process exited]"))
+            });
         div()
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -403,8 +444,8 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll_wheel(cx.listener(Self::scroll))
-            .when_some(self.pending_paste.clone(), |d, text| d.child(self.paste_bar(&text, window, cx)))
             .child(grid)
+            .when_some(self.pending_paste.clone(), |d, text| d.child(self.paste_bar(&text, window, cx)))
     }
 }
 
@@ -421,9 +462,26 @@ mod tests {
             (' ', Flags::WIDE_CHAR_SPACER, a, b),
             ('x', Flags::empty(), c, b),
         ];
-        let (text, runs) = render_line(&cells);
-        assert_eq!(text, "漢x");
-        assert_eq!(runs, vec![(3, a, b), (1, c, b)]);
+        assert_eq!(render_line(&cells), vec![
+            Segment::Cell('漢', 2, a, b),
+            Segment::Text("x".into(), vec![(1, c, b)]),
+        ]);
+    }
+
+    #[test]
+    fn render_line_isolates_non_ascii() {
+        let (a, b, c) = (red(), black(), blue());
+        let cells = [
+            ('a', Flags::empty(), a, b),
+            ('b', Flags::empty(), c, b),
+            ('❯', Flags::empty(), a, b),
+            ('c', Flags::empty(), a, b),
+        ];
+        assert_eq!(render_line(&cells), vec![
+            Segment::Text("ab".into(), vec![(1, a, b), (1, c, b)]),
+            Segment::Cell('❯', 1, a, b),
+            Segment::Text("c".into(), vec![(1, a, b)]),
+        ]);
     }
 
     #[test]
