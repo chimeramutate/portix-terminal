@@ -10,3 +10,4 @@ Changes to upstream files are listed here. Portix-only code lives under `src/por
 ## Patches
 
 - `Osc52` now defaults to `Disabled` (was `OnlyCopy`), so OSC 52 clipboard access is opt-in. Test: `tests/security.rs`.
+- `src/portix/` is Portix's own code (reply filter: `reply_for`, `ansi_rgb`, `config`). `src/lib.rs` gained one line: `pub mod portix;`.
