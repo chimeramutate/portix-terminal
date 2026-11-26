@@ -6,13 +6,13 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::{Dimensions, Grid};
-use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Cell;
-use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, Term};
-use alacritty_terminal::vte::ansi;
+use portix_terminal::event::{Event, EventListener};
+use portix_terminal::grid::{Dimensions, Grid};
+use portix_terminal::index::{Column, Line};
+use portix_terminal::term::cell::Cell;
+use portix_terminal::term::test::TermSize;
+use portix_terminal::term::{Config, Term};
+use portix_terminal::vte::ansi;
 
 macro_rules! ref_tests {
     ($($name:ident)*) => {
