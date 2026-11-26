@@ -120,10 +120,20 @@ fn random_bytes_never_panic() {
         let buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
         p.advance(&mut term, &buf);
         if i % 100 == 0 {
-            // Below MIN_COLUMNS, wide-char reflow never terminates (upstream contract).
-            let (c, l) = (MIN_COLUMNS + next() as usize % 199, 1 + next() as usize % 100);
+            let (c, l) = (1 + next() as usize % 200, 1 + next() as usize % 100);
             term.resize(TermSize::new(c, l));
-            assert_eq!((term.columns(), term.screen_lines()), (c, l));
+            assert_eq!((term.columns(), term.screen_lines()), (c.max(MIN_COLUMNS), l));
         }
     }
+}
+
+#[test]
+fn resize_to_one_column_with_wide_char_terminates() {
+    let (mut term, _) = term_with_recorder(80, 24);
+    for _ in 0..5 {
+        feed(&mut term, "漢字漢字\r\n".as_bytes());
+    }
+    term.resize(TermSize::new(1, 24));
+    assert_eq!(term.columns(), MIN_COLUMNS);
+    term.resize(TermSize::new(80, 24));
 }

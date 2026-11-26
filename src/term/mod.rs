@@ -656,8 +656,8 @@ impl<T> Term<T> {
         let old_cols = self.columns();
         let old_lines = self.screen_lines();
 
-        let num_cols = size.columns();
-        let num_lines = size.screen_lines();
+        let num_cols = cmp::max(size.columns(), MIN_COLUMNS);
+        let num_lines = cmp::max(size.screen_lines(), MIN_SCREEN_LINES);
 
         if old_cols == num_cols && old_lines == num_lines {
             debug!("Term::resize dimensions unchanged");
