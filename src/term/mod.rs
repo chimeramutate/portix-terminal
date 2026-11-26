@@ -371,12 +371,12 @@ impl Default for Config {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(rename_all = "lowercase"))]
 pub enum Osc52 {
     /// The handling of the escape sequence is disabled.
+    ///
+    /// This is the default (portix-terminal patch): remote programs must not
+    /// be able to write to or read from the clipboard unless the host opts in.
+    #[default]
     Disabled,
     /// Only copy sequence is accepted.
-    ///
-    /// This option is the default as a compromise between entirely
-    /// disabling it (the most secure) and allowing `paste` (the less secure).
-    #[default]
     OnlyCopy,
     /// Only paste sequence is accepted.
     OnlyPaste,

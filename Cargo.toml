@@ -48,6 +48,10 @@ path = "src/lib.rs"
 name = "ref"
 path = "tests/ref.rs"
 
+[[test]]
+name = "security"
+path = "tests/security.rs"
+
 [dependencies.base64]
 version = "0.22.0"
 
