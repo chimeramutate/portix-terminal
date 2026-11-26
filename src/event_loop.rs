@@ -151,7 +151,8 @@ where
             }
 
             // Parse the incoming bytes.
-            state.parser.advance(&mut **terminal, &buf[..unprocessed]);
+            let kept = state.osc_cap.filter(&mut buf[..unprocessed]);
+            state.parser.advance(&mut **terminal, &buf[..kept]);
 
             processed += unprocessed;
             unprocessed = 0;
@@ -402,6 +403,8 @@ pub struct State {
     write_list: VecDeque<Cow<'static, [u8]>>,
     writing: Option<Writing>,
     parser: ansi::Processor,
+    // Portix: cap OSC payloads (S11), see src/portix/osc_cap.rs.
+    osc_cap: crate::portix::osc_cap::OscCap,
 }
 
 impl State {

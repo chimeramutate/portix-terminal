@@ -5,3 +5,4 @@ pub mod paste;
 pub mod keys;
 pub mod session;
 pub mod view;
+pub mod osc_cap;

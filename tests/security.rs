@@ -144,3 +144,32 @@ fn new_with_one_column_and_wide_char_does_not_panic() {
     assert_eq!(term.columns(), MIN_COLUMNS);
     feed(&mut term, "漢".as_bytes());
 }
+
+#[test]
+fn unterminated_osc_is_capped() {
+    use portix_terminal::index::{Column, Line};
+    use portix_terminal::portix::osc_cap::{MAX_OSC, OscCap};
+
+    let (mut term, _) = term_with_recorder(80, 24);
+    let mut parser = Processor::<StdSyncHandler>::new();
+    let mut cap = OscCap::default();
+    let mut through = 0;
+    let mut chunk = vec![b'a'; 64 * 1024];
+    chunk[..4].copy_from_slice(b"\x1b]0;");
+    for i in 0..1024 {
+        let mut buf = chunk.clone();
+        if i > 0 {
+            buf[..4].fill(b'a');
+        }
+        let n = cap.filter(&mut buf);
+        through += n;
+        parser.advance(&mut term, &buf[..n]);
+    }
+    // 64 MiB in, only the OSC introducer plus MAX_OSC payload bytes reach vte.
+    assert!(through <= MAX_OSC + 8, "{through} bytes passed the cap");
+    let mut tail = b"\x07hi".to_vec();
+    let n = cap.filter(&mut tail);
+    parser.advance(&mut term, &tail[..n]);
+    let row: String = (0..2).map(|c| term.grid()[Line(0)][Column(c)].c).collect();
+    assert_eq!(row, "hi");
+}
