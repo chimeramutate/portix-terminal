@@ -109,8 +109,20 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> io::Result<Self> {
+        let (session, rx) = Session::spawn(program, args, 80, 24)?;
+        Ok(Self::from_session(session, rx, font_size, window, cx))
+    }
+
+    /// Wraps an already spawned session, so callers can handle a spawn error
+    /// before creating the entity (`cx.new` cannot fail).
+    pub fn from_session(
+        session: Session,
+        rx: Receiver<Event>,
+        font_size: f32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let (cols, lines) = (80, 24);
-        let (session, rx) = Session::spawn(program, args, cols, lines)?;
         let font = font(FONT);
         let font_size = px(font_size);
         let ts = window.text_system();
@@ -119,7 +131,7 @@ impl TerminalView {
         let cell_h = (ts.ascent(id, font_size) + ts.descent(id, font_size).abs()).ceil();
         let focus = cx.focus_handle();
         window.focus(&focus);
-        Ok(Self {
+        Self {
             session,
             focus,
             font,
@@ -132,7 +144,7 @@ impl TerminalView {
             exited: false,
             pending_paste: None,
             _pump: Self::pump(rx, cx),
-        })
+        }
     }
 
     pub fn exited(&self) -> bool {
