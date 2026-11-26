@@ -1,6 +1,5 @@
 //! PTY session: spawns a child on a PTY, drives a `Term`, and kills the whole
-//! process group on drop. This is the only file in the crate's Portix code
-//! that uses `unsafe`.
+//! process group on drop. Signals go through `rustix::process`, so no `unsafe`.
 
 use std::collections::HashMap;
 use std::io;
@@ -9,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
+
+use rustix::process::{kill_process_group, test_kill_process, Pid, Signal};
 
 use crate::event::{Event, EventListener, Notify, WindowSize};
 use crate::event_loop::{EventLoop, Msg, Notifier};
@@ -94,7 +95,15 @@ impl Session {
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
         let notifier = Notifier(event_loop.channel());
         let _ = slot.set(Notifier(event_loop.channel()));
-        event_loop.spawn();
+        // The loop can end without a ChildExit (Exited(None), poll/read error).
+        // The returned EventLoop owns the Pty, whose drop reaps the child, so
+        // mark exited only after that drop: from then on the pgid may be reused.
+        let loop_thread = event_loop.spawn();
+        let done = exited.clone();
+        thread::spawn(move || {
+            drop(loop_thread.join());
+            done.store(true, Ordering::SeqCst);
+        });
 
         Ok((Session { term, notifier, size, exited, pid }, rx))
     }
@@ -127,14 +136,14 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let pid = self.pid as i32;
         let _ = self.notifier.0.send(Msg::Shutdown);
         // Child already reaped: its pid/group may belong to someone else now.
+        let Some(pid) = Pid::from_raw(self.pid as i32) else { return };
         if self.exited() {
             return;
         }
-        // SAFETY: plain signal to our own child's process group (child called setsid).
-        unsafe { libc::kill(-pid, libc::SIGHUP) };
+        // The child called setsid, so its pid is also its process group id.
+        let _ = kill_process_group(pid, Signal::HUP);
         // Upstream Pty::drop blocks in wait(); a SIGHUP-ignoring child must still die.
         let exited = self.exited.clone();
         thread::spawn(move || {
@@ -142,11 +151,8 @@ impl Drop for Session {
             if exited.load(Ordering::SeqCst) {
                 return;
             }
-            // SAFETY: signal 0 only probes for existence.
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
-            if alive {
-                // SAFETY: SIGKILL to the child's process group.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            if test_kill_process(pid).is_ok() {
+                let _ = kill_process_group(pid, Signal::KILL);
             }
         });
     }
@@ -174,9 +180,12 @@ mod tests {
         }
     }
 
+    fn pid_of(pid: u32) -> Pid {
+        Pid::from_raw(pid as i32).unwrap()
+    }
+
     fn gone(pid: u32) -> bool {
-        // SAFETY: signal 0 only probes for existence.
-        unsafe { libc::kill(pid as i32, 0) != 0 }
+        test_kill_process(pid_of(pid)).is_err()
     }
 
     fn wait_gone(pid: u32, secs: u64) -> bool {
@@ -211,8 +220,8 @@ mod tests {
         let pid = s.pid();
         drop(s);
         assert!(wait_gone(pid, 3), "child {pid} survived drop");
-        // SAFETY: cleanup of our own test child on failure.
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        // Cleanup of our own test child on failure.
+        let _ = kill_process_group(pid_of(pid), Signal::KILL);
     }
 
     #[test]
@@ -224,8 +233,8 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         drop(s);
         let ok = wait_gone(pid, 4);
-        // SAFETY: cleanup of our own test child on failure.
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        // Cleanup of our own test child on failure.
+        let _ = kill_process_group(pid_of(pid), Signal::KILL);
         assert!(ok, "child {pid} ignoring HUP survived drop");
     }
 
@@ -254,6 +263,21 @@ mod tests {
         wait_exit(&rx);
         assert!(s.exited());
         drop(s);
+    }
+
+    #[test]
+    fn loop_end_marks_exited_without_child_exit() {
+        // Shutdown ends the loop with no ChildExit; the flag must still flip.
+        let (s, _rx) = Session::spawn("/bin/sleep", &["100".into()], 80, 24).unwrap();
+        let pid = s.pid();
+        let _ = s.notifier.0.send(Msg::Shutdown);
+        // Pty::drop sends SIGHUP and reaps, so sleep dies and the flag is set.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !s.exited() {
+            assert!(Instant::now() < end, "exited not set after loop end");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone(pid));
     }
 
     #[test]

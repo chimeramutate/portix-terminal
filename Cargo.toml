@@ -109,7 +109,7 @@ version = "1.0.0"
 
 [target."cfg(unix)".dependencies.rustix]
 version = "1.0.0"
-features = ["std"]
+features = ["std", "process"]
 default-features = false
 
 [target."cfg(unix)".dependencies.rustix-openpty]
