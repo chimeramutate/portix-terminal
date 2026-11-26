@@ -76,12 +76,18 @@ fn color(c: Color) -> Hsla {
     })
 }
 
-/// First 3 lines with control characters stripped, for the paste preview.
+/// First 3 lines with control characters stripped, for the paste preview,
+/// plus a "+N more lines" line when the paste is longer.
 fn preview(text: &str) -> Vec<String> {
-    text.split(['\r', '\n'])
-        .take(3)
-        .map(|l| l.chars().filter(|c| !c.is_control()).collect())
-        .collect()
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let total = text.lines().count();
+    let mut out: Vec<String> =
+        text.lines().take(3).map(|l| l.chars().filter(|c| !c.is_control()).collect()).collect();
+    if total > 3 {
+        let n = total - 3;
+        out.push(format!("+{n} more line{}", if n == 1 { "" } else { "s" }));
+    }
+    out
 }
 
 pub struct TerminalView {
@@ -498,6 +504,8 @@ mod tests {
 
     #[test]
     fn preview_is_three_clean_lines() {
-        assert_eq!(preview("a\x1bb\rc\rd\re"), vec!["ab", "c", "d"]);
+        assert_eq!(preview("a\x1bb\rc\rd\re"), vec!["ab", "c", "d", "+1 more line"]);
+        assert_eq!(preview("a\r\nb\r\nc\r\n"), vec!["a", "b", "c"]);
+        assert_eq!(preview("1\n2\n3\n4\n5\n"), vec!["1", "2", "3", "+2 more lines"]);
     }
 }

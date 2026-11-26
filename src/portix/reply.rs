@@ -37,7 +37,7 @@ const STANDARD: [(u8, u8, u8); 16] = [
     (0xb4, 0x8e, 0xad),
     (0x88, 0xc0, 0xd0),
     (0xe5, 0xe9, 0xf0),
-    (0x4c, 0x56, 0x6a),
+    (0x61, 0x6e, 0x88),
     (0xbf, 0x61, 0x6a),
     (0xa3, 0xbe, 0x8c),
     (0xeb, 0xcb, 0x8b),
@@ -75,6 +75,7 @@ mod tests {
     #[test]
     fn ansi_rgb_samples() {
         assert_eq!(ansi_rgb(1), Rgb { r: 0xbf, g: 0x61, b: 0x6a });
+        assert_eq!(ansi_rgb(8), Rgb { r: 0x61, g: 0x6e, b: 0x88 });
         assert_eq!(ansi_rgb(14), Rgb { r: 0x8f, g: 0xbc, b: 0xbb });
         assert_eq!(ansi_rgb(16), Rgb { r: 0, g: 0, b: 0 });
         assert_eq!(ansi_rgb(231), Rgb { r: 255, g: 255, b: 255 });
