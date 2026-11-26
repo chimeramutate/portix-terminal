@@ -5,12 +5,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use crate::event::{Event, EventListener, Notify, WindowSize};
-use crate::event_loop::{EventLoop, EventLoopSender, Msg};
+use crate::event_loop::{EventLoop, Msg, Notifier};
 use crate::portix::reply::{config, reply_for};
 use crate::sync::FairMutex;
 use crate::term::Term;
@@ -25,25 +26,23 @@ pub fn clamp_size(cols: usize, lines: usize) -> TermSize {
     TermSize::new(cols.clamp(MIN_COLUMNS, MAX_COLS), lines.clamp(MIN_SCREEN_LINES, MAX_LINES))
 }
 
-#[derive(Clone)]
-struct Notifier(EventLoopSender);
-
-impl Notify for Notifier {
-    fn notify<B: Into<std::borrow::Cow<'static, [u8]>>>(&self, bytes: B) {
-        let _ = self.0.send(Msg::Input(bytes.into()));
-    }
-}
-
 /// Event listener that answers fixed-format queries and forwards every event.
+///
+/// It already writes `PtyWrite`/size/color replies to the PTY, so UI code must
+/// not write `PtyWrite` events again.
 #[derive(Clone)]
 pub struct Proxy {
     notifier: Arc<OnceLock<Notifier>>,
+    exited: Arc<AtomicBool>,
     size: Arc<Mutex<WindowSize>>,
     tx: Sender<Event>,
 }
 
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
+        if matches!(event, Event::ChildExit(_)) {
+            self.exited.store(true, Ordering::SeqCst);
+        }
         let size = *self.size.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(reply), Some(n)) = (reply_for(&event, size), self.notifier.get()) {
             n.notify(reply.into_bytes());
@@ -56,6 +55,7 @@ pub struct Session {
     term: Arc<FairMutex<Term<Proxy>>>,
     notifier: Notifier,
     size: Arc<Mutex<WindowSize>>,
+    exited: Arc<AtomicBool>,
     pid: u32,
 }
 
@@ -75,7 +75,8 @@ impl Session {
         let size = Arc::new(Mutex::new(ws));
         let (tx, rx) = mpsc::channel();
         let slot = Arc::new(OnceLock::new());
-        let proxy = Proxy { notifier: slot.clone(), size: size.clone(), tx };
+        let exited = Arc::new(AtomicBool::new(false));
+        let proxy = Proxy { notifier: slot.clone(), exited: exited.clone(), size: size.clone(), tx };
 
         let env = HashMap::from([
             ("TERM".to_string(), "xterm-256color".to_string()),
@@ -90,12 +91,12 @@ impl Session {
         let pid = pty.child().id();
 
         let term = Arc::new(FairMutex::new(Term::new(config(), &dims, proxy.clone())));
-        let event_loop = EventLoop::new(term.clone(), proxy, pty, false, false)?;
+        let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
         let notifier = Notifier(event_loop.channel());
-        let _ = slot.set(notifier.clone());
+        let _ = slot.set(Notifier(event_loop.channel()));
         event_loop.spawn();
 
-        Ok((Session { term, notifier, size, pid }, rx))
+        Ok((Session { term, notifier, size, exited, pid }, rx))
     }
 
     pub fn term(&self) -> &Arc<FairMutex<Term<Proxy>>> {
@@ -104,6 +105,11 @@ impl Session {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// True once the child has exited (its pid may be reused after that).
+    pub fn exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
@@ -123,11 +129,19 @@ impl Drop for Session {
     fn drop(&mut self) {
         let pid = self.pid as i32;
         let _ = self.notifier.0.send(Msg::Shutdown);
+        // Child already reaped: its pid/group may belong to someone else now.
+        if self.exited() {
+            return;
+        }
         // SAFETY: plain signal to our own child's process group (child called setsid).
         unsafe { libc::kill(-pid, libc::SIGHUP) };
         // Upstream Pty::drop blocks in wait(); a SIGHUP-ignoring child must still die.
+        let exited = self.exited.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(2));
+            if exited.load(Ordering::SeqCst) {
+                return;
+            }
             // SAFETY: signal 0 only probes for existence.
             let alive = unsafe { libc::kill(pid, 0) } == 0;
             if alive {
@@ -213,6 +227,33 @@ mod tests {
         // SAFETY: cleanup of our own test child on failure.
         unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         assert!(ok, "child {pid} ignoring HUP survived drop");
+    }
+
+    #[test]
+    fn empty_write_is_harmless() {
+        let (s, _rx) = Session::spawn("/bin/cat", &[], 80, 24).unwrap();
+        s.write(Vec::new());
+        s.write(b"hi\r".to_vec());
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let row: String = {
+                let t = s.term().lock();
+                (0..2).map(|c| t.grid()[Line(0)][Column(c)].c).collect()
+            };
+            if row == "hi" {
+                break;
+            }
+            assert!(Instant::now() < end, "no echo, row0={row:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn no_signal_after_child_exit() {
+        let (s, rx) = sh("exit 0");
+        wait_exit(&rx);
+        assert!(s.exited());
+        drop(s);
     }
 
     #[test]
