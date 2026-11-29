@@ -46,10 +46,6 @@ fn osc52_is_ignored_by_default() {
 
 const SIZE: WindowSize = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
 
-fn replies(events: &Rc<RefCell<Vec<Event>>>) -> Vec<String> {
-    events.borrow().iter().filter_map(|e| reply_for(e, SIZE)).collect()
-}
-
 #[test]
 fn osc52_positive_control() {
     let config = Config { osc52: Osc52::CopyPaste, ..Default::default() };
@@ -62,18 +58,92 @@ fn osc52_positive_control() {
 
 #[test]
 fn title_is_never_echoed() {
-    let (mut term, events) = term_with_recorder(80, 24);
-    feed(&mut term, b"\x1b]2;$(rm -rf ~)\x07\x1b[21t\x1b[20t");
-    assert!(replies(&events).iter().all(|r| !r.contains("rm")));
+    for kind in KINDS {
+        let (written, _) = through_session(kind, b"\x1b]2;$(rm -rf ~)\x07\x1b[21t\x1b[20tok");
+        assert!(written.is_empty(), "{kind:?} wrote {written:?}");
+    }
 }
 
 #[test]
 fn device_attributes_still_answered() {
-    let (mut term, events) = term_with_recorder(80, 24);
-    feed(&mut term, b"\x1b[c");
-    let r = replies(&events);
-    assert_eq!(r.len(), 1);
-    assert!(r[0].starts_with("\x1b[?"));
+    for kind in KINDS {
+        let (written, _) = through_session(kind, b"\x1b[cok");
+        let ok = written.starts_with(b"\x1b[?") && written.ends_with(b"c");
+        assert!(ok, "{kind:?} wrote {written:?}");
+        assert_eq!(written.iter().filter(|&&b| b == 0x1b).count(), 1, "{kind:?}");
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Pty,
+    Stream,
+}
+
+const KINDS: [Kind; 2] = [Kind::Pty, Kind::Stream];
+
+/// Feeds `bytes` (which must end with `ok`) to a session of `kind` and returns
+/// the bytes it wrote back (replies) plus its events. PTY: a raw-mode child
+/// `cat`s the bytes to the terminal, then copies what the session writes to a file.
+fn through_session(kind: Kind, bytes: &[u8]) -> (Vec<u8>, Vec<Event>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use portix_terminal::index::{Column, Line};
+    use portix_terminal::portix::session::{Session, StreamSink};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let tag = format!("portix-sec-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+    let dir = std::env::temp_dir();
+    let (inp, out) = (dir.join(format!("{tag}.in")), dir.join(format!("{tag}.out")));
+    let (w_tx, w_rx) = mpsc::channel();
+    let (session, rx, _input) = match kind {
+        Kind::Pty => {
+            std::fs::write(&inp, bytes).unwrap();
+            let script = r#"stty raw -echo; cat "$0"; cat > "$1""#;
+            let args =
+                ["-c", script, inp.to_str().unwrap(), out.to_str().unwrap()].map(String::from);
+            let (s, rx) = Session::spawn("/bin/sh", &args, 80, 24).unwrap();
+            (s, rx, None)
+        },
+        Kind::Stream => {
+            let (in_tx, in_rx) = mpsc::channel();
+            let sink = StreamSink {
+                write: Box::new(move |b| {
+                    let _ = w_tx.send(b);
+                }),
+                resize: Box::new(|_, _| {}),
+            };
+            let (s, rx) = Session::stream(80, 24, in_rx, sink);
+            for c in bytes.chunks(64 * 1024) {
+                in_tx.send(c.to_vec()).unwrap();
+            }
+            (s, rx, Some(in_tx))
+        },
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let row: String = {
+            let t = session.term().lock();
+            (0..2).map(|c| t.grid()[Line(0)][Column(c)].c).collect()
+        };
+        if row == "ok" {
+            break;
+        }
+        assert!(Instant::now() < end, "{kind:?}: row0={row:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Replies are written before `ok` is parsed; give the PTY child time to copy them.
+    std::thread::sleep(Duration::from_millis(300));
+    let written = match kind {
+        Kind::Pty => std::fs::read(&out).unwrap_or_default(),
+        Kind::Stream => w_rx.try_iter().flatten().collect(),
+    };
+    drop(session);
+    let _ = std::fs::remove_file(&inp);
+    let _ = std::fs::remove_file(&out);
+    (written, rx.try_iter().collect())
 }
 
 #[test]
@@ -172,4 +242,22 @@ fn unterminated_osc_is_capped() {
     parser.advance(&mut term, &tail[..n]);
     let row: String = (0..2).map(|c| term.grid()[Line(0)][Column(c)].c).collect();
     assert_eq!(row, "hi");
+}
+
+#[test]
+fn unterminated_osc_is_capped_in_sessions() {
+    use portix_terminal::portix::osc_cap::MAX_OSC;
+
+    let mut bytes = b"\x1b]2;".to_vec();
+    bytes.resize(1 << 20, b'a');
+    bytes.extend(b"\x07ok");
+    for kind in KINDS {
+        let (_, events) = through_session(kind, &bytes);
+        let title = events.iter().find_map(|e| match e {
+            Event::Title(t) => Some(t.len()),
+            _ => None,
+        });
+        let len = title.unwrap_or_else(|| panic!("{kind:?}: no title event"));
+        assert!(len <= MAX_OSC, "{kind:?}: title of {len} bytes passed the cap");
+    }
 }

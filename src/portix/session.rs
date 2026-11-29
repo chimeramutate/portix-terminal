@@ -1,5 +1,7 @@
-//! PTY session: spawns a child on a PTY, drives a `Term`, and kills the whole
-//! process group on drop. Signals go through `rustix::process`, so no `unsafe`.
+//! Terminal session. `Session::spawn` runs a child on a PTY and kills its whole
+//! process group on drop (signals go through `rustix::process`, so no `unsafe`).
+//! `Session::stream` drives a `Term` from a byte stream (e.g. a remote channel),
+//! sending keystrokes and replies to a `StreamSink`.
 
 use std::collections::HashMap;
 use std::io;
@@ -7,18 +9,20 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process_group, test_kill_process, Pid, Signal};
 
 use crate::event::{Event, EventListener, Notify, WindowSize};
 use crate::event_loop::{EventLoop, Msg, Notifier};
+use crate::portix::osc_cap::OscCap;
 use crate::portix::reply::{config, reply_for};
 use crate::sync::FairMutex;
 use crate::term::Term;
 use crate::term::test::TermSize;
 use crate::term::{MIN_COLUMNS, MIN_SCREEN_LINES};
 use crate::tty::{self, Options, Shell};
+use crate::vte::ansi::{Processor, StdSyncHandler};
 
 pub const MAX_COLS: usize = 1000;
 pub const MAX_LINES: usize = 500;
@@ -27,13 +31,38 @@ pub fn clamp_size(cols: usize, lines: usize) -> TermSize {
     TermSize::new(cols.clamp(MIN_COLUMNS, MAX_COLS), lines.clamp(MIN_SCREEN_LINES, MAX_LINES))
 }
 
+/// Byte-stream session output. Both callbacks run on session threads and the
+/// caller's thread, often with the `Term` locked, so they must not block.
+pub struct StreamSink {
+    /// Keystrokes and filtered replies.
+    pub write: Box<dyn Fn(Vec<u8>) + Send + Sync>,
+    /// `(cols, lines)` after clamping.
+    pub resize: Box<dyn Fn(u16, u16) + Send + Sync>,
+}
+
+/// Where keystrokes and replies go.
+enum Writer {
+    Pty(Notifier),
+    Stream(StreamSink),
+}
+
+impl Writer {
+    fn write(&self, bytes: Vec<u8>) {
+        match self {
+            Writer::Pty(n) => n.notify(bytes),
+            Writer::Stream(_) if bytes.is_empty() => {},
+            Writer::Stream(s) => (s.write)(bytes),
+        }
+    }
+}
+
 /// Event listener that answers fixed-format queries and forwards every event.
 ///
-/// It already writes `PtyWrite`/size/color replies to the PTY, so UI code must
-/// not write `PtyWrite` events again.
+/// It already writes `PtyWrite`/size/color replies to the session's writer, so
+/// UI code must not write `PtyWrite` events again.
 #[derive(Clone)]
 pub struct Proxy {
-    notifier: Arc<OnceLock<Notifier>>,
+    writer: Arc<OnceLock<Writer>>,
     exited: Arc<AtomicBool>,
     size: Arc<Mutex<WindowSize>>,
     tx: Sender<Event>,
@@ -45,8 +74,8 @@ impl EventListener for Proxy {
             self.exited.store(true, Ordering::SeqCst);
         }
         let size = *self.size.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(reply), Some(n)) = (reply_for(&event, size), self.notifier.get()) {
-            n.notify(reply.into_bytes());
+        if let (Some(reply), Some(w)) = (reply_for(&event, size), self.writer.get()) {
+            w.write(reply.into_bytes());
         }
         let _ = self.tx.send(event);
     }
@@ -54,10 +83,11 @@ impl EventListener for Proxy {
 
 pub struct Session {
     term: Arc<FairMutex<Term<Proxy>>>,
-    notifier: Notifier,
+    writer: Arc<OnceLock<Writer>>,
     size: Arc<Mutex<WindowSize>>,
     exited: Arc<AtomicBool>,
-    pid: u32,
+    /// PTY child; `None` for stream sessions.
+    pid: Option<u32>,
 }
 
 fn window_size(cols: usize, lines: usize, cell_w: u16, cell_h: u16) -> WindowSize {
@@ -77,7 +107,7 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let slot = Arc::new(OnceLock::new());
         let exited = Arc::new(AtomicBool::new(false));
-        let proxy = Proxy { notifier: slot.clone(), exited: exited.clone(), size: size.clone(), tx };
+        let proxy = Proxy { writer: slot.clone(), exited: exited.clone(), size: size.clone(), tx };
 
         let env = HashMap::from([
             ("TERM".to_string(), "xterm-256color".to_string()),
@@ -93,8 +123,7 @@ impl Session {
 
         let term = Arc::new(FairMutex::new(Term::new(config(), &dims, proxy.clone())));
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
-        let notifier = Notifier(event_loop.channel());
-        let _ = slot.set(Notifier(event_loop.channel()));
+        let _ = slot.set(Writer::Pty(Notifier(event_loop.channel())));
         // The loop can end without a ChildExit (Exited(None), poll/read error).
         // The returned EventLoop owns the Pty, whose drop reaps the child, so
         // mark exited only after that drop: from then on the pgid may be reused.
@@ -105,40 +134,104 @@ impl Session {
             done.store(true, Ordering::SeqCst);
         });
 
-        Ok((Session { term, notifier, size, exited, pid }, rx))
+        Ok((Session { term, writer: slot, size, exited, pid: Some(pid) }, rx))
+    }
+
+    /// Drives a `Term` from `input` chunks. Keystrokes and replies go to
+    /// `sink.write`. When `input` disconnects the session counts as exited and
+    /// a `ChildExit` (status success) is sent, as on the PTY path.
+    pub fn stream(
+        cols: usize,
+        lines: usize,
+        input: Receiver<Vec<u8>>,
+        sink: StreamSink,
+    ) -> (Session, Receiver<Event>) {
+        let dims = clamp_size(cols, lines);
+        let size = Arc::new(Mutex::new(window_size(dims.columns, dims.screen_lines, 1, 1)));
+        let (tx, rx) = mpsc::channel();
+        let writer = Arc::new(OnceLock::from(Writer::Stream(sink)));
+        let exited = Arc::new(AtomicBool::new(false));
+        let proxy = Proxy { writer: writer.clone(), exited: exited.clone(), size: size.clone(), tx };
+        let term = Arc::new(FairMutex::new(Term::new(config(), &dims, proxy.clone())));
+
+        let t = term.clone();
+        let done = exited.clone();
+        thread::spawn(move || {
+            // Same OSC cap and parser path as `EventLoop::pty_read`.
+            let mut cap = OscCap::default();
+            let mut parser = Processor::<StdSyncHandler>::new();
+            loop {
+                let chunk = match parser.sync_timeout().sync_timeout() {
+                    None => input.recv().map_err(|_| true),
+                    Some(at) => input
+                        .recv_timeout(at.saturating_duration_since(Instant::now()))
+                        .map_err(|e| e == mpsc::RecvTimeoutError::Disconnected),
+                };
+                let mut chunk = match chunk {
+                    Ok(c) => c,
+                    Err(true) => break,
+                    // Synchronized update timed out.
+                    Err(false) => {
+                        parser.stop_sync(&mut *t.lock());
+                        proxy.send_event(Event::Wakeup);
+                        continue;
+                    },
+                };
+                let kept = cap.filter(&mut chunk);
+                parser.advance(&mut *t.lock(), &chunk[..kept]);
+                if kept > 0 && parser.sync_bytes_count() < kept {
+                    proxy.send_event(Event::Wakeup);
+                }
+            }
+            t.lock().exit();
+            done.store(true, Ordering::SeqCst);
+            proxy.send_event(Event::ChildExit(Default::default()));
+            proxy.send_event(Event::Wakeup);
+        });
+
+        (Session { term, writer, size, exited, pid: None }, rx)
     }
 
     pub fn term(&self) -> &Arc<FairMutex<Term<Proxy>>> {
         &self.term
     }
 
-    pub fn pid(&self) -> u32 {
+    pub fn pid(&self) -> Option<u32> {
         self.pid
     }
 
-    /// True once the child has exited (its pid may be reused after that).
+    /// True once the child has exited (its pid may be reused after that), or
+    /// a stream session's input has closed.
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::SeqCst)
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
-        self.notifier.notify(bytes);
+        if let Some(w) = self.writer.get() {
+            w.write(bytes);
+        }
     }
 
     pub fn resize(&self, cols: usize, lines: usize, cell_w: u16, cell_h: u16) {
         let dims = clamp_size(cols, lines);
         let ws = window_size(dims.columns, dims.screen_lines, cell_w, cell_h);
         *self.size.lock().unwrap_or_else(|e| e.into_inner()) = ws;
-        let _ = self.notifier.0.send(Msg::Resize(ws));
+        match self.writer.get() {
+            Some(Writer::Pty(n)) => drop(n.0.send(Msg::Resize(ws))),
+            Some(Writer::Stream(s)) => (s.resize)(ws.num_cols, ws.num_lines),
+            None => {},
+        }
         self.term.lock().resize(dims);
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.notifier.0.send(Msg::Shutdown);
+        // Stream sessions own no process; their thread ends when input closes.
+        let (Some(Writer::Pty(n)), Some(pid)) = (self.writer.get(), self.pid) else { return };
+        let _ = n.0.send(Msg::Shutdown);
         // Child already reaped: its pid/group may belong to someone else now.
-        let Some(pid) = Pid::from_raw(self.pid as i32) else { return };
+        let Some(pid) = Pid::from_raw(pid as i32) else { return };
         if self.exited() {
             return;
         }
@@ -163,6 +256,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::grid::Dimensions;
     use crate::index::{Column, Line};
 
     fn sh(script: &str) -> (Session, Receiver<Event>) {
@@ -217,7 +311,7 @@ mod tests {
     #[test]
     fn drop_kills_process_group() {
         let (s, _rx) = Session::spawn("/bin/sleep", &["100".into()], 80, 24).unwrap();
-        let pid = s.pid();
+        let pid = s.pid().unwrap();
         drop(s);
         assert!(wait_gone(pid, 3), "child {pid} survived drop");
         // Cleanup of our own test child on failure.
@@ -229,7 +323,7 @@ mod tests {
         let (s, _rx) =
             Session::spawn("/bin/sh", &["-c".into(), "trap \"\" HUP; sleep 100".into()], 80, 24)
                 .unwrap();
-        let pid = s.pid();
+        let pid = s.pid().unwrap();
         thread::sleep(Duration::from_millis(300));
         drop(s);
         let ok = wait_gone(pid, 4);
@@ -269,8 +363,9 @@ mod tests {
     fn loop_end_marks_exited_without_child_exit() {
         // Shutdown ends the loop with no ChildExit; the flag must still flip.
         let (s, _rx) = Session::spawn("/bin/sleep", &["100".into()], 80, 24).unwrap();
-        let pid = s.pid();
-        let _ = s.notifier.0.send(Msg::Shutdown);
+        let pid = s.pid().unwrap();
+        let Some(Writer::Pty(n)) = s.writer.get() else { unreachable!() };
+        let _ = n.0.send(Msg::Shutdown);
         // Pty::drop sends SIGHUP and reaps, so sleep dies and the flag is set.
         let end = Instant::now() + Duration::from_secs(5);
         while !s.exited() {
@@ -305,5 +400,111 @@ mod tests {
                 _ => {},
             }
         }
+    }
+
+    type Sunk = (Receiver<Vec<u8>>, Receiver<(u16, u16)>);
+
+    fn stream() -> (Session, Receiver<Event>, Sender<Vec<u8>>, Sunk) {
+        let (in_tx, in_rx) = mpsc::channel();
+        let (w_tx, w_rx) = mpsc::channel();
+        let (r_tx, r_rx) = mpsc::channel();
+        let sink = StreamSink {
+            write: Box::new(move |b| {
+                let _ = w_tx.send(b);
+            }),
+            resize: Box::new(move |c, l| {
+                let _ = r_tx.send((c, l));
+            }),
+        };
+        let (s, rx) = Session::stream(80, 24, in_rx, sink);
+        (s, rx, in_tx, (w_rx, r_rx))
+    }
+
+    fn row0(s: &Session, n: usize) -> String {
+        let t = s.term().lock();
+        (0..n).map(|c| t.grid()[Line(0)][Column(c)].c).collect()
+    }
+
+    fn wait_row0(s: &Session, want: &str, secs: u64) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while row0(s, want.len()) != want {
+            assert!(Instant::now() < end, "row0={:?}", row0(s, want.len()));
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn stream_session_renders_input() {
+        let (s, _rx, input, _sink) = stream();
+        input.send(b"hi".to_vec()).unwrap();
+        wait_row0(&s, "hi", 1);
+        assert_eq!(s.pid(), None);
+    }
+
+    #[test]
+    fn stream_session_answers_da_through_sink() {
+        // What the PTY path produces for the same query.
+        let (_p, prx) = sh("printf '\\033[c'; sleep 1");
+        let pty_reply = loop {
+            match prx.recv_timeout(Duration::from_secs(5)).expect("no PTY DA reply") {
+                e @ Event::PtyWrite(_) => break reply_for(&e, window_size(80, 24, 1, 1)).unwrap(),
+                _ => {},
+            }
+        };
+        let (_s, _rx, input, (w, _)) = stream();
+        input.send(b"\x1b[c".to_vec()).unwrap();
+        let got = w.recv_timeout(Duration::from_secs(1)).expect("no DA reply on sink");
+        assert_eq!(got, pty_reply.into_bytes());
+        assert!(got.starts_with(b"\x1b[?"));
+    }
+
+    #[test]
+    fn stream_session_does_not_echo_title() {
+        let (_s, _rx, input, (w, _)) = stream();
+        input.send(b"\x1b]2;$(rm -rf ~)\x07\x1b[21t".to_vec()).unwrap();
+        assert!(w.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn stream_session_clamps_resize() {
+        let (s, _rx, _input, (_, r)) = stream();
+        s.resize(100000, 100000, 1, 1);
+        assert_eq!(r.recv_timeout(Duration::from_secs(1)).unwrap(), (MAX_COLS as u16, MAX_LINES as u16));
+        let t = s.term().lock();
+        assert_eq!((t.columns(), t.screen_lines()), (MAX_COLS, MAX_LINES));
+    }
+
+    #[test]
+    fn stream_session_exits_when_input_closes() {
+        let (s, rx, input, _sink) = stream();
+        assert!(!s.exited());
+        drop(input);
+        let end = Instant::now() + Duration::from_secs(1);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if let Event::ChildExit(_) = rx.recv_timeout(left).expect("no exit event within 1s") {
+                break;
+            }
+        }
+        assert!(s.exited());
+    }
+
+    #[test]
+    fn stream_session_caps_osc() {
+        use crate::portix::osc_cap::MAX_OSC;
+        // A 1 MB OSC title, split across chunks; the BEL ends it so `ok` renders.
+        let (s, rx, input, _sink) = stream();
+        input.send(b"\x1b]2;".to_vec()).unwrap();
+        for _ in 0..16 {
+            input.send(vec![b'a'; 64 * 1024]).unwrap();
+        }
+        input.send(b"\x07ok".to_vec()).unwrap();
+        wait_row0(&s, "ok", 5);
+        let title = rx.try_iter().find_map(|e| match e {
+            Event::Title(t) => Some(t),
+            _ => None,
+        });
+        let title = title.expect("no title event");
+        assert!(title.len() <= MAX_OSC, "title of {} bytes passed the cap", title.len());
     }
 }
