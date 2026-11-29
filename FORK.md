@@ -23,6 +23,7 @@ Changes to upstream files are listed here. Portix-only code lives under `src/por
   - `paste`: bracketed-paste sanitizing.
   - `keys`: keystroke to PTY byte encoding.
   - `session`: PTY `Session` that kills the child's process group on drop.
+  - Byte-stream Session: `Session::stream` drives a `Term` from an `mpsc::Receiver<Vec<u8>>` (same `OscCap` and parser path as `pty_read`, same `Proxy` reply filter) and writes keystrokes and replies to a `StreamSink`; input disconnect counts as exit. `Session::pid` is now `Option<u32>` (`None` for streams). Tests: `src/portix/session.rs`, `tests/security.rs` (reply and OSC cases run on both kinds).
   - `view`: gpui `TerminalView`.
   - `osc_cap`: `OscCap`, caps OSC payloads at `MAX_OSC` (4096) bytes.
 - `src/event_loop.rs`: `State` holds an `OscCap`, and `pty_read` runs each read through it before `parser.advance` (S11: vte 0.15 with `std` buffers OSC bytes in an uncapped `Vec`, so an unterminated `ESC ]` grew memory without bound). Tests: `src/portix/osc_cap.rs`, `tests/security.rs`.
