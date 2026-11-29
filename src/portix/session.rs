@@ -31,8 +31,9 @@ pub fn clamp_size(cols: usize, lines: usize) -> TermSize {
     TermSize::new(cols.clamp(MIN_COLUMNS, MAX_COLS), lines.clamp(MIN_SCREEN_LINES, MAX_LINES))
 }
 
-/// Byte-stream session output. Both callbacks run on session threads and the
-/// caller's thread, often with the `Term` locked, so they must not block.
+/// Byte-stream session output. Neither callback may block: `write` runs on the
+/// parser thread with the `Term` locked (replies) and on the caller's thread
+/// (keystrokes); `resize` runs on the caller's thread, unlocked.
 pub struct StreamSink {
     /// Keystrokes and filtered replies.
     pub write: Box<dyn Fn(Vec<u8>) + Send + Sync>,
@@ -43,7 +44,13 @@ pub struct StreamSink {
 /// Where keystrokes and replies go.
 enum Writer {
     Pty(Notifier),
-    Stream(StreamSink),
+    /// `None` once the `Session` is dropped, so the sink closures are released
+    /// even while the parser thread still waits on `input`.
+    Stream(Mutex<Option<StreamSink>>),
+}
+
+fn sink(m: &Mutex<Option<StreamSink>>) -> std::sync::MutexGuard<'_, Option<StreamSink>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Writer {
@@ -51,7 +58,11 @@ impl Writer {
         match self {
             Writer::Pty(n) => n.notify(bytes),
             Writer::Stream(_) if bytes.is_empty() => {},
-            Writer::Stream(s) => (s.write)(bytes),
+            Writer::Stream(m) => {
+                if let Some(s) = sink(m).as_ref() {
+                    (s.write)(bytes);
+                }
+            },
         }
     }
 }
@@ -140,6 +151,10 @@ impl Session {
     /// Drives a `Term` from `input` chunks. Keystrokes and replies go to
     /// `sink.write`. When `input` disconnects the session counts as exited and
     /// a `ChildExit` (status success) is sent, as on the PTY path.
+    ///
+    /// Dropping the `Session` drops `sink` (its closures and whatever they
+    /// capture) at once. The parser thread, and the `Term` it shares, end when
+    /// the `input` sender is dropped.
     pub fn stream(
         cols: usize,
         lines: usize,
@@ -149,7 +164,7 @@ impl Session {
         let dims = clamp_size(cols, lines);
         let size = Arc::new(Mutex::new(window_size(dims.columns, dims.screen_lines, 1, 1)));
         let (tx, rx) = mpsc::channel();
-        let writer = Arc::new(OnceLock::from(Writer::Stream(sink)));
+        let writer = Arc::new(OnceLock::from(Writer::Stream(Mutex::new(Some(sink)))));
         let exited = Arc::new(AtomicBool::new(false));
         let proxy = Proxy { writer: writer.clone(), exited: exited.clone(), size: size.clone(), tx };
         let term = Arc::new(FairMutex::new(Term::new(config(), &dims, proxy.clone())));
@@ -218,7 +233,11 @@ impl Session {
         *self.size.lock().unwrap_or_else(|e| e.into_inner()) = ws;
         match self.writer.get() {
             Some(Writer::Pty(n)) => drop(n.0.send(Msg::Resize(ws))),
-            Some(Writer::Stream(s)) => (s.resize)(ws.num_cols, ws.num_lines),
+            Some(Writer::Stream(m)) => {
+                if let Some(s) = sink(m).as_ref() {
+                    (s.resize)(ws.num_cols, ws.num_lines);
+                }
+            },
             None => {},
         }
         self.term.lock().resize(dims);
@@ -227,7 +246,12 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Stream sessions own no process; their thread ends when input closes.
+        // Stream sessions own no process: release the sink, and the parser
+        // thread ends when input closes.
+        if let Some(Writer::Stream(m)) = self.writer.get() {
+            drop(sink(m).take());
+            return;
+        }
         let (Some(Writer::Pty(n)), Some(pid)) = (self.writer.get(), self.pid) else { return };
         let _ = n.0.send(Msg::Shutdown);
         // Child already reaped: its pid/group may belong to someone else now.
@@ -506,5 +530,28 @@ mod tests {
         });
         let title = title.expect("no title event");
         assert!(title.len() <= MAX_OSC, "title of {} bytes passed the cap", title.len());
+    }
+
+    #[test]
+    fn stream_session_drop_releases_sink() {
+        let held = Arc::new(());
+        let (w, r) = (held.clone(), held.clone());
+        let sink = StreamSink {
+            write: Box::new(move |_| {
+                let _ = &w;
+            }),
+            resize: Box::new(move |_, _| {
+                let _ = &r;
+            }),
+        };
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (s, _rx) = Session::stream(80, 24, in_rx, sink);
+        in_tx.send(b"\x1b[c".to_vec()).unwrap();
+        assert_eq!(Arc::strong_count(&held), 3);
+        drop(s);
+        // Input is still open, yet the sink closures are gone.
+        assert_eq!(Arc::strong_count(&held), 1);
+        in_tx.send(b"\x1b[c".to_vec()).unwrap();
+        drop(in_tx);
     }
 }
