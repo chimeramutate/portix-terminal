@@ -10,18 +10,21 @@ use portix_ui::{self as ui, gpui};
 use gpui::{
     App, ClipboardItem, Context, Div, FocusHandle, Focusable, Font, Hsla, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, StyledText, Task, TextRun,
-    Window, canvas, div, font, prelude::*, px, rgb,
+    TextSystem, Window, canvas, div, font, prelude::*, px, rgb,
 };
 
 use crate::event::Event;
 use crate::grid::{Dimensions, Scroll};
 use crate::index::{Column, Side};
+use crate::portix::find::{self, clamp_font};
+pub use crate::portix::find::FindStatus;
 use crate::portix::keys::key_bytes;
 use crate::portix::paste::{Paste, paste};
 use crate::portix::reply::ansi_rgb;
 use crate::portix::session::{Session, clamp_size};
 use crate::selection::{Selection, SelectionType};
 use crate::term::cell::Flags;
+use crate::term::search::Match;
 use crate::term::{TermMode, viewport_to_point};
 use crate::vte::ansi::{Color, CursorShape, Rgb};
 
@@ -64,6 +67,14 @@ pub fn render_line(cells: &[(char, Flags, Hsla, Hsla)]) -> Vec<Segment> {
     out
 }
 
+/// Cell width and height for `font` at `size`.
+fn cell_metrics(ts: &TextSystem, font: &Font, size: Pixels) -> (Pixels, Pixels) {
+    let id = ts.resolve_font(font);
+    let cell_w = ts.advance(id, size, 'm').map(|s| s.width).unwrap_or(size * 0.6);
+    let cell_h = (ts.ascent(id, size) + ts.descent(id, size).abs()).ceil();
+    (cell_w, cell_h)
+}
+
 fn hsla(c: Rgb) -> Hsla {
     rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32).into()
 }
@@ -104,6 +115,11 @@ pub struct TerminalView {
     exited: bool,
     /// Sanitized text of an unbracketed multi-line paste awaiting confirmation.
     pending_paste: Option<String>,
+    /// Find matches, oldest first, and the index of the current one.
+    // ponytail: matches are a snapshot from `find`; output arriving while the
+    // bar is open is not re-searched. Re-run `find` on Wakeup if that matters.
+    matches: Vec<Match>,
+    current: usize,
     _pump: Task<()>,
 }
 
@@ -130,11 +146,8 @@ impl TerminalView {
     ) -> Self {
         let (cols, lines) = (80, 24);
         let font = font(FONT);
-        let font_size = px(font_size);
-        let ts = window.text_system();
-        let id = ts.resolve_font(&font);
-        let cell_w = ts.advance(id, font_size, 'm').map(|s| s.width).unwrap_or(font_size * 0.6);
-        let cell_h = (ts.ascent(id, font_size) + ts.descent(id, font_size).abs()).ceil();
+        let font_size = px(clamp_font(font_size));
+        let (cell_w, cell_h) = cell_metrics(window.text_system(), &font, font_size);
         let focus = cx.focus_handle();
         window.focus(&focus);
         Self {
@@ -149,12 +162,64 @@ impl TerminalView {
             scroll_acc: 0.,
             exited: false,
             pending_paste: None,
+            matches: Vec::new(),
+            current: 0,
             _pump: Self::pump(rx, cx),
         }
     }
 
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    pub fn font_size(&self) -> f32 {
+        f32::from(self.font_size)
+    }
+
+    /// Clamps to 8.0..=48.0, recomputes cell size, relayouts (PTY resize follows from layout).
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<'_, Self>) {
+        self.font_size = px(clamp_font(size));
+        (self.cell_w, self.cell_h) = cell_metrics(cx.text_system(), &self.font, self.font_size);
+        // Forces the next layout to resize, so the PTY gets the new cell pixels
+        // even when the grid dimensions come out the same.
+        self.size = (0, 0);
+        cx.notify();
+    }
+
+    /// Literal, case-insensitive search over scrollback + screen. Empty/whitespace query clears.
+    /// Selects the match nearest the bottom (latest output) as current and scrolls it into view.
+    pub fn find(&mut self, query: &str, cx: &mut Context<'_, Self>) -> FindStatus {
+        self.matches = find::matches(&self.session.term().lock(), query);
+        self.current = self.matches.len().saturating_sub(1);
+        self.reveal(cx)
+    }
+
+    /// Moves to the next newer match, wrapping.
+    pub fn find_next(&mut self, cx: &mut Context<'_, Self>) -> FindStatus {
+        self.current = find::step(self.current, self.matches.len(), true);
+        self.reveal(cx)
+    }
+
+    /// Moves to the next older match, wrapping.
+    pub fn find_prev(&mut self, cx: &mut Context<'_, Self>) -> FindStatus {
+        self.current = find::step(self.current, self.matches.len(), false);
+        self.reveal(cx)
+    }
+
+    pub fn clear_find(&mut self, cx: &mut Context<'_, Self>) {
+        self.matches.clear();
+        self.current = 0;
+        cx.notify();
+    }
+
+    /// Scrolls the current match into view and reports the position.
+    fn reveal(&mut self, cx: &mut Context<'_, Self>) -> FindStatus {
+        let total = self.matches.len();
+        if let Some(m) = self.matches.get(self.current) {
+            self.session.term().lock().scroll_to_point(*m.start());
+        }
+        cx.notify();
+        FindStatus { current: if total == 0 { 0 } else { self.current + 1 }, total }
     }
 
     /// Drains PTY events and repaints at most once per wake. Replies are
@@ -316,6 +381,18 @@ impl TerminalView {
         let show_cursor =
             content.mode.contains(TermMode::SHOW_CURSOR) && cursor.shape != CursorShape::Hidden;
         let mut rows: Vec<Vec<(char, Flags, Hsla, Hsla)>> = vec![Vec::new(); term.screen_lines()];
+        // Matches touching the viewport, with whether each is the current one.
+        let top = -(content.display_offset as i32);
+        let bottom = top + term.screen_lines() as i32 - 1;
+        let visible: Vec<(&Match, bool)> = self
+            .matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.end().line.0 >= top && m.start().line.0 <= bottom)
+            .map(|(i, m)| (m, i == self.current))
+            .collect();
+        // The terminal theme is always dark, so use the dark palette.
+        let amber: Hsla = rgb(ui::DARK.amber).into();
         for item in content.display_iter {
             let Ok(row) = usize::try_from(item.point.line.0 + content.display_offset as i32) else {
                 continue;
@@ -332,6 +409,11 @@ impl TerminalView {
             let at_cursor = show_cursor && item.point == cursor.point;
             if cell.flags.contains(Flags::INVERSE) ^ selected ^ at_cursor {
                 std::mem::swap(&mut fg, &mut bg);
+            }
+            match visible.iter().find(|(m, _)| m.contains(&item.point)) {
+                Some((_, true)) => (fg, bg) = (hsla(ansi_rgb(257)), amber),
+                Some((_, false)) => bg = amber.opacity(0.35),
+                None => {},
             }
             if let Some(r) = rows.get_mut(row) {
                 r.push((cell.c, cell.flags, fg, bg));
