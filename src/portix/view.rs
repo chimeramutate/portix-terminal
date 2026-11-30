@@ -4,7 +4,7 @@
 
 use std::io;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portix_ui::{self as ui, gpui};
 use gpui::{
@@ -124,6 +124,9 @@ pub struct TerminalView {
     matches: Vec<Match>,
     current: usize,
     history: usize,
+    /// Output arrived since the last full re-search, and when that ran.
+    find_dirty: bool,
+    last_find: Instant,
     _pump: Task<()>,
 }
 
@@ -171,6 +174,8 @@ impl TerminalView {
             matches: Vec::new(),
             current: 0,
             history: 0,
+            find_dirty: false,
+            last_find: Instant::now(),
             _pump: Self::pump(rx, cx),
         }
     }
@@ -214,10 +219,9 @@ impl TerminalView {
 
     /// Re-runs the active query so matches follow output scrolling into
     /// history and reflow after a resize, keeping the same match current.
-    // ponytail: full re-search per output wakeup (<= every 8ms) while a query
-    // is active. If that shows up with big scrollback, shift stored points by
-    // the history growth and search only the changed lines.
     fn refresh_find(&mut self) {
+        self.find_dirty = false;
+        self.last_find = Instant::now();
         if self.query.is_empty() {
             return;
         }
@@ -225,6 +229,32 @@ impl TerminalView {
         (self.matches, self.current) =
             find::refresh(&term, &self.query, &self.matches, self.current, self.history);
         self.history = term.grid().history_size();
+    }
+
+    /// Per pump tick. New output shifts matches by the history growth (cheap)
+    /// and schedules a full re-search, run at most every 100ms; it stays
+    /// pending across idle ticks so the last output still gets one. Returns
+    /// whether it re-searched (repaint) and whether one is still pending.
+    // ponytail: full scrollback scan every 100ms during continuous output while
+    // a query is active. Upgrade: search only the newly written lines.
+    fn tick_find(&mut self, output: bool) -> (bool, bool) {
+        if self.query.is_empty() {
+            return (false, false);
+        }
+        if output {
+            let history = self.session.term().lock().grid().history_size();
+            // Shrunk = cleared; leave it to the re-search.
+            if history > self.history {
+                find::shift(&mut self.matches, (history - self.history) as i32);
+                self.history = history;
+            }
+            self.find_dirty = true;
+        }
+        if self.find_dirty && self.last_find.elapsed() >= Duration::from_millis(100) {
+            self.refresh_find();
+            return (true, false);
+        }
+        (false, self.find_dirty)
     }
 
     /// Moves to the next newer match, wrapping.
@@ -260,6 +290,7 @@ impl TerminalView {
     // ponytail: 8ms polling even when idle; switch to an async channel if wakeups matter.
     fn pump(rx: Receiver<Event>, cx: &mut Context<'_, Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut find_pending = false;
             loop {
                 cx.background_executor().timer(Duration::from_millis(8)).await;
                 let (mut dirty, mut exit, mut closed) = (false, false, false);
@@ -275,16 +306,18 @@ impl TerminalView {
                         },
                     }
                 }
-                if dirty || exit {
+                if dirty || exit || find_pending {
                     let alive = this.update(cx, |v, cx| {
                         v.exited |= exit;
-                        if dirty {
-                            v.refresh_find();
+                        let (searched, pending) = v.tick_find(dirty);
+                        if dirty || exit || searched {
+                            cx.notify();
                         }
-                        cx.notify();
+                        pending
                     });
-                    if alive.is_err() {
-                        return;
+                    match alive {
+                        Ok(pending) => find_pending = pending,
+                        Err(_) => return,
                     }
                 }
                 if closed {

@@ -73,6 +73,15 @@ pub fn refresh<T>(
     (found, i)
 }
 
+/// Moves matches up by `grown` lines of new history, so they stay on their
+/// text between full re-searches.
+pub fn shift(matches: &mut [Match], grown: i32) {
+    for m in matches {
+        let (s, e) = (*m.start(), *m.end());
+        *m = Point::new(s.line - grown, s.column)..=Point::new(e.line - grown, e.column);
+    }
+}
+
 /// Index after moving one match toward newer output (`forward`) or older, wrapping.
 pub fn step(i: usize, total: usize, forward: bool) -> usize {
     if total == 0 {
@@ -168,6 +177,23 @@ mod tests {
         assert_eq!(cur, 0);
         let grown = (t.grid().history_size() - history) as i32;
         assert_eq!(after[cur].start().line, before[0].start().line - grown);
+    }
+
+    #[test]
+    fn shift_follows_history_growth() {
+        let mut t = term("a\r\nneedle one\r\nb\r\nneedle two");
+        let mut ms = matches(&t, "needle");
+        let history = t.grid().history_size();
+        let more: String = (0..30).map(|n| format!("\r\nx{n}")).collect();
+        Processor::<StdSyncHandler>::new().advance(&mut t, more.as_bytes());
+        let grown = t.grid().history_size() - history;
+        assert!(grown > 0);
+        let old = ms.clone();
+        shift(&mut ms, grown as i32);
+        for (m, o) in ms.iter().zip(&old) {
+            assert_eq!(m.start().line, o.start().line - grown);
+            assert_eq!(text_at(&t, m), "needle");
+        }
     }
 
     #[test]
