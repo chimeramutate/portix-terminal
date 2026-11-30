@@ -16,7 +16,7 @@ use gpui::{
 use crate::event::Event;
 use crate::grid::{Dimensions, Scroll};
 use crate::index::{Column, Side};
-use crate::portix::find::{self, clamp_font};
+use crate::portix::find::{self, clamp_font, font_change};
 pub use crate::portix::find::FindStatus;
 use crate::portix::keys::key_bytes;
 use crate::portix::paste::{Paste, paste};
@@ -115,11 +115,15 @@ pub struct TerminalView {
     exited: bool,
     /// Sanitized text of an unbracketed multi-line paste awaiting confirmation.
     pending_paste: Option<String>,
-    /// Find matches, oldest first, and the index of the current one.
-    // ponytail: matches are a snapshot from `find`; output arriving while the
-    // bar is open is not re-searched. Re-run `find` on Wakeup if that matters.
+    /// Set by zoom so the next layout resizes the PTY (new cell pixels) even
+    /// when the grid dimensions come out the same.
+    resize_pending: bool,
+    /// Active find query ("" = none), its matches oldest first, the index of
+    /// the current one, and the history size they were computed against.
+    query: String,
     matches: Vec<Match>,
     current: usize,
+    history: usize,
     _pump: Task<()>,
 }
 
@@ -162,8 +166,11 @@ impl TerminalView {
             scroll_acc: 0.,
             exited: false,
             pending_paste: None,
+            resize_pending: false,
+            query: String::new(),
             matches: Vec::new(),
             current: 0,
+            history: 0,
             _pump: Self::pump(rx, cx),
         }
     }
@@ -177,21 +184,47 @@ impl TerminalView {
     }
 
     /// Clamps to 8.0..=48.0, recomputes cell size, relayouts (PTY resize follows from layout).
+    /// No-op when the clamped size is unchanged (e.g. zooming past a bound).
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<'_, Self>) {
-        self.font_size = px(clamp_font(size));
+        let Some(size) = font_change(self.font_size(), size) else { return };
+        self.font_size = px(size);
         (self.cell_w, self.cell_h) = cell_metrics(cx.text_system(), &self.font, self.font_size);
-        // Forces the next layout to resize, so the PTY gets the new cell pixels
-        // even when the grid dimensions come out the same.
-        self.size = (0, 0);
+        self.resize_pending = true;
         cx.notify();
     }
 
     /// Literal, case-insensitive search over scrollback + screen. Empty/whitespace query clears.
     /// Selects the match nearest the bottom (latest output) as current and scrolls it into view.
+    /// The query stays active: matches are refreshed after output and resizes.
     pub fn find(&mut self, query: &str, cx: &mut Context<'_, Self>) -> FindStatus {
-        self.matches = find::matches(&self.session.term().lock(), query);
+        let term = self.session.term().lock();
+        self.matches = find::matches(&term, query);
+        self.history = term.grid().history_size();
+        drop(term);
+        self.query = query.to_owned();
         self.current = self.matches.len().saturating_sub(1);
         self.reveal(cx)
+    }
+
+    /// Current position; changes without a call when output or a resize refreshes the matches.
+    pub fn find_status(&self) -> FindStatus {
+        let total = self.matches.len();
+        FindStatus { current: if total == 0 { 0 } else { self.current + 1 }, total }
+    }
+
+    /// Re-runs the active query so matches follow output scrolling into
+    /// history and reflow after a resize, keeping the same match current.
+    // ponytail: full re-search per output wakeup (<= every 8ms) while a query
+    // is active. If that shows up with big scrollback, shift stored points by
+    // the history growth and search only the changed lines.
+    fn refresh_find(&mut self) {
+        if self.query.is_empty() {
+            return;
+        }
+        let term = self.session.term().lock();
+        (self.matches, self.current) =
+            find::refresh(&term, &self.query, &self.matches, self.current, self.history);
+        self.history = term.grid().history_size();
     }
 
     /// Moves to the next newer match, wrapping.
@@ -207,6 +240,7 @@ impl TerminalView {
     }
 
     pub fn clear_find(&mut self, cx: &mut Context<'_, Self>) {
+        self.query.clear();
         self.matches.clear();
         self.current = 0;
         cx.notify();
@@ -214,12 +248,11 @@ impl TerminalView {
 
     /// Scrolls the current match into view and reports the position.
     fn reveal(&mut self, cx: &mut Context<'_, Self>) -> FindStatus {
-        let total = self.matches.len();
         if let Some(m) = self.matches.get(self.current) {
             self.session.term().lock().scroll_to_point(*m.start());
         }
         cx.notify();
-        FindStatus { current: if total == 0 { 0 } else { self.current + 1 }, total }
+        self.find_status()
     }
 
     /// Drains PTY events and repaints at most once per wake. Replies are
@@ -245,6 +278,9 @@ impl TerminalView {
                 if dirty || exit {
                     let alive = this.update(cx, |v, cx| {
                         v.exited |= exit;
+                        if dirty {
+                            v.refresh_find();
+                        }
                         cx.notify();
                     });
                     if alive.is_err() {
@@ -366,10 +402,12 @@ impl TerminalView {
         self.origin = origin;
         let dims = clamp_size((width / self.cell_w) as usize, (height / self.cell_h) as usize);
         let size = (dims.columns, dims.screen_lines);
-        if size != self.size {
+        if size != self.size || self.resize_pending {
             self.size = size;
+            self.resize_pending = false;
             let (w, h) = (f32::from(self.cell_w) as u16, f32::from(self.cell_h) as u16);
             self.session.resize(size.0, size.1, w, h);
+            self.refresh_find();
             cx.notify();
         }
     }
@@ -382,6 +420,10 @@ impl TerminalView {
             content.mode.contains(TermMode::SHOW_CURSOR) && cursor.shape != CursorShape::Hidden;
         let mut rows: Vec<Vec<(char, Flags, Hsla, Hsla)>> = vec![Vec::new(); term.screen_lines()];
         // Matches touching the viewport, with whether each is the current one.
+        // ponytail: `find` scans all scrollback under the term lock on the gpui
+        // thread, and each cell below does a linear `visible.iter().find`; a
+        // 1-char query over big scrollback means huge match counts. Upgrade:
+        // cap matches, or bucket them into per-row column ranges.
         let top = -(content.display_offset as i32);
         let bottom = top + term.screen_lines() as i32 - 1;
         let visible: Vec<(&Match, bool)> = self

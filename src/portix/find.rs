@@ -20,6 +20,11 @@ pub fn clamp_font(size: f32) -> f32 {
     size.clamp(MIN_FONT, MAX_FONT)
 }
 
+/// The clamped new size, or None when it equals `current` (nothing to do).
+pub fn font_change(current: f32, requested: f32) -> Option<f32> {
+    Some(clamp_font(requested)).filter(|&s| s != current)
+}
+
 /// Backslash-escapes regex metacharacters (the regex-syntax set).
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -45,6 +50,27 @@ pub fn matches<T>(term: &Term<T>, query: &str) -> Vec<Match> {
     let start = Point::new(term.topmost_line(), Column(0));
     let end = Point::new(term.bottommost_line(), term.last_column());
     RegexIter::new(start, end, Direction::Right, term, &mut regex).collect()
+}
+
+/// Re-runs `query` after the grid changed (new output, resize) and keeps the
+/// old current match current: its start shifted up by the history growth since
+/// `history` was taken. Not found (reflow, cleared, history at its cap) → the
+/// old index, clamped.
+pub fn refresh<T>(
+    term: &Term<T>,
+    query: &str,
+    old: &[Match],
+    current: usize,
+    history: usize,
+) -> (Vec<Match>, usize) {
+    let found = matches(term, query);
+    let grown = term.grid().history_size() as i32 - history as i32;
+    let i = old
+        .get(current)
+        .map(|m| Point::new(m.start().line - grown, m.start().column))
+        .and_then(|p| found.iter().position(|m| *m.start() == p))
+        .unwrap_or(current.min(found.len().saturating_sub(1)));
+    (found, i)
 }
 
 /// Index after moving one match toward newer output (`forward`) or older, wrapping.
@@ -120,10 +146,50 @@ mod tests {
         assert_eq!(step(next, n, false) + 1, 3);
     }
 
+    /// Text under a match, for checking that refreshed matches still cover the query.
+    fn text_at<T>(t: &Term<T>, m: &Match) -> String {
+        let (s, e) = (m.start(), m.end());
+        (s.column.0..=e.column.0).map(|c| t.grid()[s.line][Column(c)].c).collect()
+    }
+
+    #[test]
+    fn refresh_follows_output_into_history() {
+        let mut t = term("a\r\nneedle one\r\nb\r\nneedle two");
+        let before = matches(&t, "needle");
+        let history = t.grid().history_size();
+        // Current = "needle one"; then push enough lines to scroll both into history.
+        let more: String = (0..30).map(|n| format!("\r\nx{n}")).collect();
+        Processor::<StdSyncHandler>::new().advance(&mut t, more.as_bytes());
+        assert!(t.grid().history_size() > history);
+        assert_ne!(text_at(&t, &before[0]), "needle", "stale points drift");
+        let (after, cur) = refresh(&t, "needle", &before, 0, history);
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|m| text_at(&t, m).eq_ignore_ascii_case("needle")));
+        assert_eq!(cur, 0);
+        let grown = (t.grid().history_size() - history) as i32;
+        assert_eq!(after[cur].start().line, before[0].start().line - grown);
+    }
+
+    #[test]
+    fn refresh_clamps_when_matches_vanish() {
+        let t = term("needle");
+        let before = matches(&term("needle\r\nneedle\r\nneedle"), "needle");
+        let (after, cur) = refresh(&t, "needle", &before, 2, 0);
+        assert_eq!((after.len(), cur), (1, 0));
+        let (none, cur) = refresh(&t, "zzz", &before, 2, 0);
+        assert_eq!((none.len(), cur), (0, 0));
+    }
+
     #[test]
     fn font_size_clamps() {
         assert_eq!(clamp_font(4.0), 8.0);
         assert_eq!(clamp_font(60.0), 48.0);
         assert_eq!(clamp_font(13.0), 13.0);
+        // At a bound, zooming further is a no-op (no forced PTY resize).
+        assert_eq!(font_change(48.0, 49.0), None);
+        assert_eq!(font_change(8.0, 7.0), None);
+        assert_eq!(font_change(13.0, 13.0), None);
+        assert_eq!(font_change(13.0, 14.0), Some(14.0));
+        assert_eq!(font_change(47.0, 60.0), Some(48.0));
     }
 }
