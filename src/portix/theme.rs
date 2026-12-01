@@ -17,6 +17,11 @@ impl Default for Theme {
     }
 }
 
+/// Background opacity for the view: 0.3..=1.0, and 1.0 for NaN.
+pub fn clamp_opacity(opacity: f32) -> f32 {
+    if opacity.is_nan() { 1. } else { opacity.clamp(0.3, 1.) }
+}
+
 const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
 fn split(c: u32) -> Rgb {
@@ -165,6 +170,14 @@ mod tests {
         assert_eq!(names.len(), PRESETS.len());
         assert_eq!(Theme::named("nope"), Theme::default());
         assert_eq!(Theme::named(" Nord ").name, "Nord");
+    }
+
+    #[test]
+    fn opacity_is_bounded() {
+        assert_eq!(clamp_opacity(0.8), 0.8);
+        assert_eq!(clamp_opacity(0.), 0.3);
+        assert_eq!(clamp_opacity(7.), 1.);
+        assert_eq!(clamp_opacity(f32::NAN), 1.);
     }
 
     #[test]

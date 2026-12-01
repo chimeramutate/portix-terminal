@@ -10,7 +10,7 @@ use portix_ui::{self as ui, gpui};
 use gpui::{
     App, ClipboardItem, Context, Div, FocusHandle, Focusable, Font, Hsla, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, StyledText, Task, TextRun,
-    TextSystem, Window, canvas, div, font, prelude::*, px, rgb,
+    TextSystem, Window, canvas, div, font, prelude::*, px, rgb, transparent_black,
 };
 
 use crate::event::Event;
@@ -20,7 +20,7 @@ use crate::portix::find::{self, clamp_font, font_change};
 pub use crate::portix::find::FindStatus;
 use crate::portix::keys::key_bytes;
 use crate::portix::paste::{Paste, paste};
-use crate::portix::theme::Theme;
+use crate::portix::theme::{Theme, clamp_opacity};
 use crate::portix::session::{Session, clamp_size};
 use crate::selection::{Selection, SelectionType};
 use crate::term::cell::Flags;
@@ -104,6 +104,8 @@ fn preview(text: &str) -> Vec<String> {
 pub struct TerminalView {
     session: Session,
     theme: Theme,
+    /// Of the background only; text stays opaque.
+    opacity: f32,
     focus: FocusHandle,
     font: Font,
     font_size: Pixels,
@@ -161,6 +163,7 @@ impl TerminalView {
         Self {
             session,
             theme: Theme::default(),
+            opacity: 1.,
             focus,
             font,
             font_size,
@@ -193,6 +196,13 @@ impl TerminalView {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<'_, Self>) {
         self.theme = theme;
         self.session.set_theme(theme);
+        cx.notify();
+    }
+
+    /// Background opacity, clamped to 0.3..=1.0 so text never floats on nothing.
+    /// Below 1 the window behind shows through, if the window is transparent.
+    pub fn set_opacity(&mut self, opacity: f32, cx: &mut Context<'_, Self>) {
+        self.opacity = clamp_opacity(opacity);
         cx.notify();
     }
 
@@ -480,6 +490,7 @@ impl TerminalView {
             .collect();
         // Find hits are amber on every theme, light or dark.
         let amber: Hsla = rgb(ui::DARK.amber).into();
+        let default_bg = hsla(self.theme.rgb(257));
         for item in content.display_iter {
             let Ok(row) = usize::try_from(item.point.line.0 + content.display_offset as i32) else {
                 continue;
@@ -496,6 +507,10 @@ impl TerminalView {
             let at_cursor = show_cursor && item.point == cursor.point;
             if cell.flags.contains(Flags::INVERSE) ^ selected ^ at_cursor {
                 std::mem::swap(&mut fg, &mut bg);
+            }
+            // The view's own background shows through, at its opacity.
+            if bg == default_bg {
+                bg = transparent_black();
             }
             match visible.iter().find(|(m, _)| m.contains(&item.point)) {
                 Some((_, true)) => (fg, bg) = (hsla(self.theme.rgb(257)), amber),
@@ -614,7 +629,7 @@ impl Render for TerminalView {
             .children(self.lines())
             .when(self.exited, |d| {
                 let exited = div().absolute().bottom_0().left_0().right_0().h(cell_h);
-                d.child(exited.bg(hsla(self.theme.rgb(257))).child("[process exited]"))
+                d.child(exited.bg(hsla(self.theme.rgb(257)).opacity(self.opacity)).child("[process exited]"))
             });
         div()
             .track_focus(&self.focus)
@@ -622,7 +637,7 @@ impl Render for TerminalView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(self.theme.rgb(257)))
+            .bg(hsla(self.theme.rgb(257)).opacity(self.opacity))
             .text_color(hsla(self.theme.rgb(256)))
             .font_family(FONT)
             .text_size(self.font_size)
