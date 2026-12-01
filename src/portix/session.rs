@@ -17,6 +17,7 @@ use crate::event::{Event, EventListener, Notify, WindowSize};
 use crate::event_loop::{EventLoop, Msg, Notifier};
 use crate::portix::osc_cap::OscCap;
 use crate::portix::reply::{config, reply_for};
+use crate::portix::theme::Theme;
 use crate::sync::FairMutex;
 use crate::term::Term;
 use crate::term::test::TermSize;
@@ -76,6 +77,7 @@ pub struct Proxy {
     writer: Arc<OnceLock<Writer>>,
     exited: Arc<AtomicBool>,
     size: Arc<Mutex<WindowSize>>,
+    theme: Arc<Mutex<Theme>>,
     tx: Sender<Event>,
 }
 
@@ -85,7 +87,8 @@ impl EventListener for Proxy {
             self.exited.store(true, Ordering::SeqCst);
         }
         let size = *self.size.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(reply), Some(w)) = (reply_for(&event, size), self.writer.get()) {
+        let theme = *self.theme.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(reply), Some(w)) = (reply_for(&event, size, &theme), self.writer.get()) {
             w.write(reply.into_bytes());
         }
         let _ = self.tx.send(event);
@@ -97,6 +100,7 @@ pub struct Session {
     writer: Arc<OnceLock<Writer>>,
     size: Arc<Mutex<WindowSize>>,
     exited: Arc<AtomicBool>,
+    theme: Arc<Mutex<Theme>>,
     /// PTY child; `None` for stream sessions.
     pid: Option<u32>,
 }
@@ -118,7 +122,8 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let slot = Arc::new(OnceLock::new());
         let exited = Arc::new(AtomicBool::new(false));
-        let proxy = Proxy { writer: slot.clone(), exited: exited.clone(), size: size.clone(), tx };
+        let theme = Arc::new(Mutex::new(Theme::default()));
+        let proxy = Proxy { writer: slot.clone(), exited: exited.clone(), size: size.clone(), theme: theme.clone(), tx };
 
         let env = HashMap::from([
             ("TERM".to_string(), "xterm-256color".to_string()),
@@ -145,7 +150,7 @@ impl Session {
             done.store(true, Ordering::SeqCst);
         });
 
-        Ok((Session { term, writer: slot, size, exited, pid: Some(pid) }, rx))
+        Ok((Session { term, writer: slot, size, exited, theme, pid: Some(pid) }, rx))
     }
 
     /// Drives a `Term` from `input` chunks. Keystrokes and replies go to
@@ -166,7 +171,8 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let writer = Arc::new(OnceLock::from(Writer::Stream(Mutex::new(Some(sink)))));
         let exited = Arc::new(AtomicBool::new(false));
-        let proxy = Proxy { writer: writer.clone(), exited: exited.clone(), size: size.clone(), tx };
+        let theme = Arc::new(Mutex::new(Theme::default()));
+        let proxy = Proxy { writer: writer.clone(), exited: exited.clone(), size: size.clone(), theme: theme.clone(), tx };
         let term = Arc::new(FairMutex::new(Term::new(config(), &dims, proxy.clone())));
 
         let t = term.clone();
@@ -204,7 +210,7 @@ impl Session {
             proxy.send_event(Event::Wakeup);
         });
 
-        (Session { term, writer, size, exited, pid: None }, rx)
+        (Session { term, writer, size, exited, theme, pid: None }, rx)
     }
 
     pub fn term(&self) -> &Arc<FairMutex<Term<Proxy>>> {
@@ -219,6 +225,11 @@ impl Session {
     /// a stream session's input has closed.
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::SeqCst)
+    }
+
+    /// Colors reported to programs that ask (OSC 4/10/11).
+    pub fn set_theme(&self, theme: Theme) {
+        *self.theme.lock().unwrap_or_else(|e| e.into_inner()) = theme;
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
@@ -471,7 +482,7 @@ mod tests {
         let (_p, prx) = sh("printf '\\033[c'; sleep 1");
         let pty_reply = loop {
             match prx.recv_timeout(Duration::from_secs(5)).expect("no PTY DA reply") {
-                e @ Event::PtyWrite(_) => break reply_for(&e, window_size(80, 24, 1, 1)).unwrap(),
+                e @ Event::PtyWrite(_) => break reply_for(&e, window_size(80, 24, 1, 1), &Theme::default()).unwrap(),
                 _ => {},
             }
         };

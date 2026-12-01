@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use portix_terminal::grid::Dimensions;
 use portix_terminal::event::{Event, EventListener, WindowSize};
+use portix_terminal::portix::theme::Theme;
 use portix_terminal::portix::reply::{config, reply_for, SCROLLBACK};
 use portix_terminal::term::test::TermSize;
 use portix_terminal::term::{Config, MIN_COLUMNS, Osc52, Term};
@@ -159,7 +160,7 @@ fn hyperlinks_never_emit_events() {
     feed(&mut term, b"\x1b]8;;file:///etc/passwd\x07 x \x1b]8;;\x07");
     for e in events.borrow().iter() {
         if !matches!(e, Event::Wakeup | Event::MouseCursorDirty) {
-            assert!(reply_for(e, SIZE).is_none(), "{e:?}");
+            assert!(reply_for(e, SIZE, &Theme::default()).is_none(), "{e:?}");
         }
     }
 }

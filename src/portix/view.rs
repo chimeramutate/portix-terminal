@@ -20,7 +20,7 @@ use crate::portix::find::{self, clamp_font, font_change};
 pub use crate::portix::find::FindStatus;
 use crate::portix::keys::key_bytes;
 use crate::portix::paste::{Paste, paste};
-use crate::portix::reply::ansi_rgb;
+use crate::portix::theme::Theme;
 use crate::portix::session::{Session, clamp_size};
 use crate::selection::{Selection, SelectionType};
 use crate::term::cell::Flags;
@@ -79,10 +79,10 @@ fn hsla(c: Rgb) -> Hsla {
     rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32).into()
 }
 
-fn color(c: Color) -> Hsla {
+fn color(theme: &Theme, c: Color) -> Hsla {
     hsla(match c {
-        Color::Named(n) => ansi_rgb(n as usize),
-        Color::Indexed(i) => ansi_rgb(i as usize),
+        Color::Named(n) => theme.rgb(n as usize),
+        Color::Indexed(i) => theme.rgb(i as usize),
         Color::Spec(rgb) => rgb,
     })
 }
@@ -103,6 +103,7 @@ fn preview(text: &str) -> Vec<String> {
 
 pub struct TerminalView {
     session: Session,
+    theme: Theme,
     focus: FocusHandle,
     font: Font,
     font_size: Pixels,
@@ -159,6 +160,7 @@ impl TerminalView {
         window.focus(&focus);
         Self {
             session,
+            theme: Theme::default(),
             focus,
             font,
             font_size,
@@ -182,6 +184,16 @@ impl TerminalView {
 
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<'_, Self>) {
+        self.theme = theme;
+        self.session.set_theme(theme);
+        cx.notify();
     }
 
     pub fn font_size(&self) -> f32 {
@@ -466,14 +478,14 @@ impl TerminalView {
             .filter(|(_, m)| m.end().line.0 >= top && m.start().line.0 <= bottom)
             .map(|(i, m)| (m, i == self.current))
             .collect();
-        // The terminal theme is always dark, so use the dark palette.
+        // Find hits are amber on every theme, light or dark.
         let amber: Hsla = rgb(ui::DARK.amber).into();
         for item in content.display_iter {
             let Ok(row) = usize::try_from(item.point.line.0 + content.display_offset as i32) else {
                 continue;
             };
             let cell = &item.cell;
-            let (mut fg, mut bg) = (color(cell.fg), color(cell.bg));
+            let (mut fg, mut bg) = (color(&self.theme, cell.fg), color(&self.theme, cell.bg));
             if cell.flags.contains(Flags::DIM) {
                 fg = fg.opacity(0.7);
             }
@@ -486,7 +498,7 @@ impl TerminalView {
                 std::mem::swap(&mut fg, &mut bg);
             }
             match visible.iter().find(|(m, _)| m.contains(&item.point)) {
-                Some((_, true)) => (fg, bg) = (hsla(ansi_rgb(257)), amber),
+                Some((_, true)) => (fg, bg) = (hsla(self.theme.rgb(257)), amber),
                 Some((_, false)) => bg = amber.opacity(0.35),
                 None => {},
             }
@@ -602,7 +614,7 @@ impl Render for TerminalView {
             .children(self.lines())
             .when(self.exited, |d| {
                 let exited = div().absolute().bottom_0().left_0().right_0().h(cell_h);
-                d.child(exited.bg(hsla(ansi_rgb(257))).child("[process exited]"))
+                d.child(exited.bg(hsla(self.theme.rgb(257))).child("[process exited]"))
             });
         div()
             .track_focus(&self.focus)
@@ -610,8 +622,8 @@ impl Render for TerminalView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(ansi_rgb(257)))
-            .text_color(hsla(ansi_rgb(256)))
+            .bg(hsla(self.theme.rgb(257)))
+            .text_color(hsla(self.theme.rgb(256)))
             .font_family(FONT)
             .text_size(self.font_size)
             .line_height(cell_h)
