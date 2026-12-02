@@ -6,3 +6,5 @@ pub mod keys;
 pub mod session;
 pub mod view;
 pub mod osc_cap;
+pub mod find;
+pub mod theme;

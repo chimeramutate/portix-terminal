@@ -4,24 +4,27 @@
 
 use std::io;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portix_ui::{self as ui, gpui};
 use gpui::{
     App, ClipboardItem, Context, Div, FocusHandle, Focusable, Font, Hsla, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, StyledText, Task, TextRun,
-    Window, canvas, div, font, prelude::*, px, rgb,
+    TextSystem, Window, canvas, div, font, prelude::*, px, rgb, transparent_black,
 };
 
 use crate::event::Event;
 use crate::grid::{Dimensions, Scroll};
 use crate::index::{Column, Side};
+use crate::portix::find::{self, clamp_font, font_change};
+pub use crate::portix::find::FindStatus;
 use crate::portix::keys::key_bytes;
 use crate::portix::paste::{Paste, paste};
-use crate::portix::reply::ansi_rgb;
+use crate::portix::theme::{Theme, clamp_opacity};
 use crate::portix::session::{Session, clamp_size};
 use crate::selection::{Selection, SelectionType};
 use crate::term::cell::Flags;
+use crate::term::search::Match;
 use crate::term::{TermMode, viewport_to_point};
 use crate::vte::ansi::{Color, CursorShape, Rgb};
 
@@ -64,14 +67,22 @@ pub fn render_line(cells: &[(char, Flags, Hsla, Hsla)]) -> Vec<Segment> {
     out
 }
 
+/// Cell width and height for `font` at `size`.
+fn cell_metrics(ts: &TextSystem, font: &Font, size: Pixels) -> (Pixels, Pixels) {
+    let id = ts.resolve_font(font);
+    let cell_w = ts.advance(id, size, 'm').map(|s| s.width).unwrap_or(size * 0.6);
+    let cell_h = (ts.ascent(id, size) + ts.descent(id, size).abs()).ceil();
+    (cell_w, cell_h)
+}
+
 fn hsla(c: Rgb) -> Hsla {
     rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32).into()
 }
 
-fn color(c: Color) -> Hsla {
+fn color(theme: &Theme, c: Color) -> Hsla {
     hsla(match c {
-        Color::Named(n) => ansi_rgb(n as usize),
-        Color::Indexed(i) => ansi_rgb(i as usize),
+        Color::Named(n) => theme.rgb(n as usize),
+        Color::Indexed(i) => theme.rgb(i as usize),
         Color::Spec(rgb) => rgb,
     })
 }
@@ -92,6 +103,9 @@ fn preview(text: &str) -> Vec<String> {
 
 pub struct TerminalView {
     session: Session,
+    theme: Theme,
+    /// Of the background only; text stays opaque.
+    opacity: f32,
     focus: FocusHandle,
     font: Font,
     font_size: Pixels,
@@ -104,6 +118,18 @@ pub struct TerminalView {
     exited: bool,
     /// Sanitized text of an unbracketed multi-line paste awaiting confirmation.
     pending_paste: Option<String>,
+    /// Set by zoom so the next layout resizes the PTY (new cell pixels) even
+    /// when the grid dimensions come out the same.
+    resize_pending: bool,
+    /// Active find query ("" = none), its matches oldest first, the index of
+    /// the current one, and the history size they were computed against.
+    query: String,
+    matches: Vec<Match>,
+    current: usize,
+    history: usize,
+    /// Output arrived since the last full re-search, and when that ran.
+    find_dirty: bool,
+    last_find: Instant,
     _pump: Task<()>,
 }
 
@@ -130,15 +156,14 @@ impl TerminalView {
     ) -> Self {
         let (cols, lines) = (80, 24);
         let font = font(FONT);
-        let font_size = px(font_size);
-        let ts = window.text_system();
-        let id = ts.resolve_font(&font);
-        let cell_w = ts.advance(id, font_size, 'm').map(|s| s.width).unwrap_or(font_size * 0.6);
-        let cell_h = (ts.ascent(id, font_size) + ts.descent(id, font_size).abs()).ceil();
+        let font_size = px(clamp_font(font_size));
+        let (cell_w, cell_h) = cell_metrics(window.text_system(), &font, font_size);
         let focus = cx.focus_handle();
         window.focus(&focus);
         Self {
             session,
+            theme: Theme::default(),
+            opacity: 1.,
             focus,
             font,
             font_size,
@@ -149,6 +174,13 @@ impl TerminalView {
             scroll_acc: 0.,
             exited: false,
             pending_paste: None,
+            resize_pending: false,
+            query: String::new(),
+            matches: Vec::new(),
+            current: 0,
+            history: 0,
+            find_dirty: false,
+            last_find: Instant::now(),
             _pump: Self::pump(rx, cx),
         }
     }
@@ -157,11 +189,130 @@ impl TerminalView {
         self.exited
     }
 
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<'_, Self>) {
+        self.theme = theme;
+        self.session.set_theme(theme);
+        cx.notify();
+    }
+
+    /// Background opacity, clamped to 0.3..=1.0 so text never floats on nothing.
+    /// Below 1 the window behind shows through, if the window is transparent.
+    pub fn set_opacity(&mut self, opacity: f32, cx: &mut Context<'_, Self>) {
+        self.opacity = clamp_opacity(opacity);
+        cx.notify();
+    }
+
+    pub fn font_size(&self) -> f32 {
+        f32::from(self.font_size)
+    }
+
+    /// Clamps to 8.0..=48.0, recomputes cell size, relayouts (PTY resize follows from layout).
+    /// No-op when the clamped size is unchanged (e.g. zooming past a bound).
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<'_, Self>) {
+        let Some(size) = font_change(self.font_size(), size) else { return };
+        self.font_size = px(size);
+        (self.cell_w, self.cell_h) = cell_metrics(cx.text_system(), &self.font, self.font_size);
+        self.resize_pending = true;
+        cx.notify();
+    }
+
+    /// Literal, case-insensitive search over scrollback + screen. Empty/whitespace query clears.
+    /// Selects the match nearest the bottom (latest output) as current and scrolls it into view.
+    /// The query stays active: matches are refreshed after output and resizes.
+    pub fn find(&mut self, query: &str, cx: &mut Context<'_, Self>) -> FindStatus {
+        let term = self.session.term().lock();
+        self.matches = find::matches(&term, query);
+        self.history = term.grid().history_size();
+        drop(term);
+        self.query = query.to_owned();
+        self.current = self.matches.len().saturating_sub(1);
+        self.reveal(cx)
+    }
+
+    /// Current position; changes without a call when output or a resize refreshes the matches.
+    pub fn find_status(&self) -> FindStatus {
+        let total = self.matches.len();
+        FindStatus { current: if total == 0 { 0 } else { self.current + 1 }, total }
+    }
+
+    /// Re-runs the active query so matches follow output scrolling into
+    /// history and reflow after a resize, keeping the same match current.
+    fn refresh_find(&mut self) {
+        self.find_dirty = false;
+        self.last_find = Instant::now();
+        if self.query.is_empty() {
+            return;
+        }
+        let term = self.session.term().lock();
+        (self.matches, self.current) =
+            find::refresh(&term, &self.query, &self.matches, self.current, self.history);
+        self.history = term.grid().history_size();
+    }
+
+    /// Per pump tick. New output shifts matches by the history growth (cheap)
+    /// and schedules a full re-search, run at most every 100ms; it stays
+    /// pending across idle ticks so the last output still gets one. Returns
+    /// whether it re-searched (repaint) and whether one is still pending.
+    // ponytail: full scrollback scan every 100ms during continuous output while
+    // a query is active. Upgrade: search only the newly written lines.
+    fn tick_find(&mut self, output: bool) -> (bool, bool) {
+        if self.query.is_empty() {
+            return (false, false);
+        }
+        if output {
+            let history = self.session.term().lock().grid().history_size();
+            // Shrunk = cleared; leave it to the re-search.
+            if history > self.history {
+                find::shift(&mut self.matches, (history - self.history) as i32);
+                self.history = history;
+            }
+            self.find_dirty = true;
+        }
+        if self.find_dirty && self.last_find.elapsed() >= Duration::from_millis(100) {
+            self.refresh_find();
+            return (true, false);
+        }
+        (false, self.find_dirty)
+    }
+
+    /// Moves to the next newer match, wrapping.
+    pub fn find_next(&mut self, cx: &mut Context<'_, Self>) -> FindStatus {
+        self.current = find::step(self.current, self.matches.len(), true);
+        self.reveal(cx)
+    }
+
+    /// Moves to the next older match, wrapping.
+    pub fn find_prev(&mut self, cx: &mut Context<'_, Self>) -> FindStatus {
+        self.current = find::step(self.current, self.matches.len(), false);
+        self.reveal(cx)
+    }
+
+    pub fn clear_find(&mut self, cx: &mut Context<'_, Self>) {
+        self.query.clear();
+        self.matches.clear();
+        self.current = 0;
+        cx.notify();
+    }
+
+    /// Scrolls the current match into view and reports the position.
+    fn reveal(&mut self, cx: &mut Context<'_, Self>) -> FindStatus {
+        if let Some(m) = self.matches.get(self.current) {
+            self.session.term().lock().scroll_to_point(*m.start());
+        }
+        cx.notify();
+        self.find_status()
+    }
+
     /// Drains PTY events and repaints at most once per wake. Replies are
     /// already written by the session's `Proxy`.
     // ponytail: 8ms polling even when idle; switch to an async channel if wakeups matter.
     fn pump(rx: Receiver<Event>, cx: &mut Context<'_, Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut find_pending = false;
             loop {
                 cx.background_executor().timer(Duration::from_millis(8)).await;
                 let (mut dirty, mut exit, mut closed) = (false, false, false);
@@ -177,13 +328,18 @@ impl TerminalView {
                         },
                     }
                 }
-                if dirty || exit {
+                if dirty || exit || find_pending {
                     let alive = this.update(cx, |v, cx| {
                         v.exited |= exit;
-                        cx.notify();
+                        let (searched, pending) = v.tick_find(dirty);
+                        if dirty || exit || searched {
+                            cx.notify();
+                        }
+                        pending
                     });
-                    if alive.is_err() {
-                        return;
+                    match alive {
+                        Ok(pending) => find_pending = pending,
+                        Err(_) => return,
                     }
                 }
                 if closed {
@@ -301,10 +457,12 @@ impl TerminalView {
         self.origin = origin;
         let dims = clamp_size((width / self.cell_w) as usize, (height / self.cell_h) as usize);
         let size = (dims.columns, dims.screen_lines);
-        if size != self.size {
+        if size != self.size || self.resize_pending {
             self.size = size;
+            self.resize_pending = false;
             let (w, h) = (f32::from(self.cell_w) as u16, f32::from(self.cell_h) as u16);
             self.session.resize(size.0, size.1, w, h);
+            self.refresh_find();
             cx.notify();
         }
     }
@@ -316,12 +474,29 @@ impl TerminalView {
         let show_cursor =
             content.mode.contains(TermMode::SHOW_CURSOR) && cursor.shape != CursorShape::Hidden;
         let mut rows: Vec<Vec<(char, Flags, Hsla, Hsla)>> = vec![Vec::new(); term.screen_lines()];
+        // Matches touching the viewport, with whether each is the current one.
+        // ponytail: `find` scans all scrollback under the term lock on the gpui
+        // thread, and each cell below does a linear `visible.iter().find`; a
+        // 1-char query over big scrollback means huge match counts. Upgrade:
+        // cap matches, or bucket them into per-row column ranges.
+        let top = -(content.display_offset as i32);
+        let bottom = top + term.screen_lines() as i32 - 1;
+        let visible: Vec<(&Match, bool)> = self
+            .matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.end().line.0 >= top && m.start().line.0 <= bottom)
+            .map(|(i, m)| (m, i == self.current))
+            .collect();
+        // Find hits are amber on every theme, light or dark.
+        let amber: Hsla = rgb(ui::DARK.amber).into();
+        let default_bg = hsla(self.theme.rgb(257));
         for item in content.display_iter {
             let Ok(row) = usize::try_from(item.point.line.0 + content.display_offset as i32) else {
                 continue;
             };
             let cell = &item.cell;
-            let (mut fg, mut bg) = (color(cell.fg), color(cell.bg));
+            let (mut fg, mut bg) = (color(&self.theme, cell.fg), color(&self.theme, cell.bg));
             if cell.flags.contains(Flags::DIM) {
                 fg = fg.opacity(0.7);
             }
@@ -332,6 +507,15 @@ impl TerminalView {
             let at_cursor = show_cursor && item.point == cursor.point;
             if cell.flags.contains(Flags::INVERSE) ^ selected ^ at_cursor {
                 std::mem::swap(&mut fg, &mut bg);
+            }
+            // The view's own background shows through, at its opacity.
+            if bg == default_bg {
+                bg = transparent_black();
+            }
+            match visible.iter().find(|(m, _)| m.contains(&item.point)) {
+                Some((_, true)) => (fg, bg) = (hsla(self.theme.rgb(257)), amber),
+                Some((_, false)) => bg = amber.opacity(0.35),
+                None => {},
             }
             if let Some(r) = rows.get_mut(row) {
                 r.push((cell.c, cell.flags, fg, bg));
@@ -445,7 +629,7 @@ impl Render for TerminalView {
             .children(self.lines())
             .when(self.exited, |d| {
                 let exited = div().absolute().bottom_0().left_0().right_0().h(cell_h);
-                d.child(exited.bg(hsla(ansi_rgb(257))).child("[process exited]"))
+                d.child(exited.bg(hsla(self.theme.rgb(257)).opacity(self.opacity)).child("[process exited]"))
             });
         div()
             .track_focus(&self.focus)
@@ -453,8 +637,8 @@ impl Render for TerminalView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(ansi_rgb(257)))
-            .text_color(hsla(ansi_rgb(256)))
+            .bg(hsla(self.theme.rgb(257)).opacity(self.opacity))
+            .text_color(hsla(self.theme.rgb(256)))
             .font_family(FONT)
             .text_size(self.font_size)
             .line_height(cell_h)
