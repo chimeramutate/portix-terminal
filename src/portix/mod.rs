@@ -8,3 +8,4 @@ pub mod view;
 pub mod osc_cap;
 pub mod find;
 pub mod theme;
+pub mod mouse;
