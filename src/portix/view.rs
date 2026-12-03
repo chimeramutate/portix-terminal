@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use portix_ui::{self as ui, gpui};
 use gpui::{
     App, ClipboardItem, Context, Div, FocusHandle, Focusable, Font, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, StyledText, Task, TextRun,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, StyledText, Task, TextRun,
     TextSystem, Window, canvas, div, font, prelude::*, px, rgb, transparent_black,
 };
 
@@ -19,10 +19,11 @@ use crate::index::{Column, Side};
 use crate::portix::find::{self, clamp_font, font_change};
 pub use crate::portix::find::FindStatus;
 use crate::portix::keys::key_bytes;
+use crate::portix::mouse::{edge_scroll, selection_type, wheel_keys};
 use crate::portix::paste::{Paste, paste};
 use crate::portix::theme::{Theme, clamp_opacity};
 use crate::portix::session::{Session, clamp_size};
-use crate::selection::{Selection, SelectionType};
+use crate::selection::Selection;
 use crate::term::cell::Flags;
 use crate::term::search::Match;
 use crate::term::{TermMode, viewport_to_point};
@@ -115,6 +116,10 @@ pub struct TerminalView {
     /// Window position of the grid's top-left corner, from the last prepaint.
     origin: Point<Pixels>,
     scroll_acc: f32,
+    /// Where the mouse is while a selection drag is on, and whether the
+    /// timer that scrolls it past the grid's edge is running.
+    drag: Option<Point<Pixels>>,
+    autoscrolling: bool,
     exited: bool,
     /// Sanitized text of an unbracketed multi-line paste awaiting confirmation.
     pending_paste: Option<String>,
@@ -172,6 +177,8 @@ impl TerminalView {
             size: (cols, lines),
             origin: Point::default(),
             scroll_acc: 0.,
+            drag: None,
+            autoscrolling: false,
             exited: false,
             pending_paste: None,
             resize_pending: false,
@@ -424,32 +431,100 @@ impl TerminalView {
         (viewport_to_point(offset, crate::index::Point::new(line, Column(col))), side)
     }
 
+    /// Click: by character, Option+drag: a rectangle, double: a word,
+    /// triple: a line; Shift+click extends the selection there is.
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
         window.focus(&self.focus);
         let (point, side) = self.grid_point(ev.position);
-        self.session.term().lock().selection = Some(Selection::new(SelectionType::Simple, point, side));
+        let mut term = self.session.term().lock();
+        match term.selection.as_mut() {
+            Some(sel) if ev.modifiers.shift => sel.update(point, side),
+            _ => term.selection = Some(Selection::new(selection_type(ev.click_count, ev.modifiers.alt), point, side)),
+        }
+        drop(term);
+        self.drag = Some(ev.position);
         cx.notify();
     }
 
-    fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
-        if ev.pressed_button != Some(MouseButton::Left) {
+    /// From a window-wide listener, so a drag keeps selecting outside the view.
+    fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<'_, Self>) {
+        if self.drag.is_none() || ev.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        let (point, side) = self.grid_point(ev.position);
+        self.drag = Some(ev.position);
+        self.extend_selection(ev.position);
+        if !self.autoscrolling && self.edge_lines(ev.position) != 0 {
+            self.autoscrolling = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    if !matches!(this.update(cx, |v, cx| v.autoscroll(cx)), Ok(true)) {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn drag_end(&mut self) {
+        self.drag = None;
+        self.autoscrolling = false;
+    }
+
+    fn extend_selection(&self, pos: Point<Pixels>) {
+        let (point, side) = self.grid_point(pos);
         if let Some(sel) = self.session.term().lock().selection.as_mut() {
             sel.update(point, side);
         }
-        cx.notify();
     }
 
+    fn edge_lines(&self, pos: Point<Pixels>) -> i32 {
+        let top = f32::from(self.origin.y);
+        let h = f32::from(self.cell_h);
+        edge_scroll(f32::from(pos.y), top, top + h * self.size.1 as f32, h)
+    }
+
+    /// One tick of scrolling while a drag is past the edge; false stops it.
+    fn autoscroll(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let lines = match self.drag {
+            Some(pos) if self.autoscrolling => self.edge_lines(pos),
+            _ => 0,
+        };
+        if lines == 0 {
+            self.autoscrolling = false;
+            return false;
+        }
+        self.session.term().lock().scroll_display(Scroll::Delta(lines));
+        if let Some(pos) = self.drag {
+            self.extend_selection(pos);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Scrollback in the shell; arrow keys in a full-screen program such as
+    /// less or htop, which has none (Shift scrolls the view anyway).
     fn scroll(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         self.scroll_acc += ev.delta.pixel_delta(self.cell_h).y / self.cell_h;
         let lines = self.scroll_acc.trunc();
-        if lines != 0. {
-            self.scroll_acc -= lines;
-            self.session.term().lock().scroll_display(Scroll::Delta(lines as i32));
-            cx.notify();
+        if lines == 0. {
+            return;
         }
+        self.scroll_acc -= lines;
+        let mode = self.mode();
+        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !ev.modifiers.shift {
+            self.session.write(wheel_keys(lines as i32, mode.contains(TermMode::APP_CURSOR)));
+        } else {
+            self.session.term().lock().scroll_display(Scroll::Delta(lines as i32));
+        }
+        cx.notify();
+    }
+
+    fn jump_to_latest(&mut self, cx: &mut Context<'_, Self>) {
+        self.session.term().lock().scroll_display(Scroll::Bottom);
+        cx.notify();
     }
 
     /// Called from prepaint with the grid's bounds; resizes the PTY on change.
@@ -603,6 +678,30 @@ impl TerminalView {
     }
 }
 
+impl TerminalView {
+    /// While output keeps coming and the view is scrolled up to read, a way
+    /// back to the newest line.
+    fn latest_button(&self, window: &Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let p = ui::palette(window);
+        div()
+            .id("jump-latest")
+            .absolute()
+            .bottom_3()
+            .right_4()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(p.surface_card))
+            .border_1()
+            .border_color(rgb(p.border))
+            .text_color(rgb(p.text))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx)))
+            .child("Latest ↓")
+    }
+}
+
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -616,11 +715,27 @@ impl Render for TerminalView {
             move |bounds, _, cx| {
                 me.update(cx, |v, cx| v.layout(bounds.origin, bounds.size.width, bounds.size.height, cx))
             },
-            |_, _, _, _| {},
+            {
+                let me = cx.entity();
+                move |_, _, window, _| {
+                    let up = me.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Bubble {
+                            me.update(cx, |v, cx| v.drag_move(ev, cx));
+                        }
+                    });
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                            up.update(cx, |v, _| v.drag_end());
+                        }
+                    });
+                }
+            },
         )
         .absolute()
         .size_full();
         let cell_h = self.cell_h;
+        let scrolled_up = self.session.term().lock().grid().display_offset() > 0;
         let grid = div()
             .relative()
             .flex_1()
@@ -644,9 +759,9 @@ impl Render for TerminalView {
             .line_height(cell_h)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .child(grid)
+            .when(scrolled_up, |d| d.child(self.latest_button(window, cx)))
             .when_some(self.pending_paste.clone(), |d, text| d.child(self.paste_bar(&text, window, cx)))
     }
 }
