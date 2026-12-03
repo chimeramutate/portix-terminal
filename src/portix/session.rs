@@ -9,8 +9,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+#[cfg(unix)]
 use rustix::process::{kill_process_group, test_kill_process, Pid, Signal};
 
 use crate::event::{Event, EventListener, Notify, WindowSize};
@@ -135,7 +136,10 @@ impl Session {
             ..Default::default()
         };
         let pty = tty::new(&opts, ws, 0)?;
-        let pid = pty.child().id();
+        #[cfg(unix)]
+        let pid = Some(pty.child().id());
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map(|p| p.get());
 
         let term = Arc::new(FairMutex::new(Term::new(config(), &dims, proxy.clone())));
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
@@ -150,7 +154,7 @@ impl Session {
             done.store(true, Ordering::SeqCst);
         });
 
-        Ok((Session { term, writer: slot, size, exited, theme, pid: Some(pid) }, rx))
+        Ok((Session { term, writer: slot, size, exited, theme, pid }, rx))
     }
 
     /// Drives a `Term` from `input` chunks. Keystrokes and replies go to
@@ -263,8 +267,19 @@ impl Drop for Session {
             drop(sink(m).take());
             return;
         }
-        let (Some(Writer::Pty(n)), Some(pid)) = (self.writer.get(), self.pid) else { return };
+        let Some(Writer::Pty(n)) = self.writer.get() else { return };
         let _ = n.0.send(Msg::Shutdown);
+        // Windows: the event loop drops the ConPTY, and closing it ends the shell.
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            self.kill_group(pid);
+        }
+    }
+}
+
+impl Session {
+    #[cfg(unix)]
+    fn kill_group(&self, pid: u32) {
         // Child already reaped: its pid/group may belong to someone else now.
         let Some(pid) = Pid::from_raw(pid as i32) else { return };
         if self.exited() {
@@ -275,7 +290,7 @@ impl Drop for Session {
         // Upstream Pty::drop blocks in wait(); a SIGHUP-ignoring child must still die.
         let exited = self.exited.clone();
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs(2));
+            thread::sleep(std::time::Duration::from_secs(2));
             if exited.load(Ordering::SeqCst) {
                 return;
             }
@@ -286,7 +301,7 @@ impl Drop for Session {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::{Duration, Instant};
 
