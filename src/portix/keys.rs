@@ -1,5 +1,31 @@
 //! Key to byte encoding. Plain parameters, no UI types.
 
+/// A key that copies or pastes instead of reaching the shell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Clip {
+    Copy,
+    Paste,
+}
+
+/// Cmd+C and Cmd+V on macOS. Elsewhere Ctrl+C is the shell's interrupt, so
+/// copy and paste are Ctrl+Shift+C and Ctrl+Shift+V, as in Linux terminals
+/// and Windows Terminal, and Ctrl+Insert and Shift+Insert.
+pub fn clip_key(key: &str, ctrl: bool, shift: bool, platform: bool, mac: bool) -> Option<Clip> {
+    let key = key.to_ascii_lowercase();
+    if mac {
+        return match (platform, key.as_str()) {
+            (true, "c") => Some(Clip::Copy),
+            (true, "v") => Some(Clip::Paste),
+            _ => None,
+        };
+    }
+    match (ctrl, shift, key.as_str()) {
+        (true, true, "c") | (true, false, "insert") => Some(Clip::Copy),
+        (true, true, "v") | (false, true, "insert") => Some(Clip::Paste),
+        _ => None,
+    }
+}
+
 pub fn key_bytes(
     key: &str,
     key_char: Option<&str>,
@@ -60,6 +86,21 @@ mod tests {
 
     fn k(key: &str, ch: Option<&str>, ctrl: bool, alt: bool, app: bool) -> Option<Vec<u8>> {
         key_bytes(key, ch, ctrl, alt, false, app)
+    }
+
+    #[test]
+    fn copy_and_paste_keys() {
+        assert_eq!(clip_key("c", false, false, true, true), Some(Clip::Copy));
+        assert_eq!(clip_key("v", false, false, true, true), Some(Clip::Paste));
+        assert_eq!(clip_key("c", true, false, false, true), None, "Ctrl+C on macOS is the shell's");
+        assert_eq!(clip_key("c", true, true, false, false), Some(Clip::Copy));
+        assert_eq!(clip_key("C", true, true, false, false), Some(Clip::Copy));
+        assert_eq!(clip_key("v", true, true, false, false), Some(Clip::Paste));
+        assert_eq!(clip_key("insert", false, true, false, false), Some(Clip::Paste));
+        assert_eq!(clip_key("insert", true, false, false, false), Some(Clip::Copy));
+        assert_eq!(clip_key("c", true, false, false, false), None, "Ctrl+C stays the interrupt");
+        assert_eq!(clip_key("v", true, false, false, false), None);
+        assert_eq!(clip_key("c", false, false, true, false), None, "the Super key is not copy on Linux");
     }
 
     #[test]
