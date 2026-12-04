@@ -18,7 +18,7 @@ use crate::grid::{Dimensions, Scroll};
 use crate::index::{Column, Side};
 use crate::portix::find::{self, clamp_font, font_change};
 pub use crate::portix::find::FindStatus;
-use crate::portix::keys::key_bytes;
+use crate::portix::keys::{Clip, clip_key, key_bytes};
 use crate::portix::mouse::{edge_scroll, selection_type, wheel_keys};
 use crate::portix::paste::{Paste, paste};
 use crate::portix::theme::{Theme, clamp_opacity};
@@ -391,22 +391,24 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        if m.platform {
-            match ks.key.as_str() {
-                "c" => {
-                    if let Some(s) = self.session.term().lock().selection_to_string() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(s));
-                    }
-                },
-                "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        self.paste_text(&text, false, cx);
-                    }
-                },
-                _ => return,
-            }
-            cx.stop_propagation();
-            return;
+        match clip_key(&ks.key, m.control, m.shift, m.platform, cfg!(target_os = "macos")) {
+            Some(Clip::Copy) => {
+                if let Some(s) = self.session.term().lock().selection_to_string() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(s));
+                }
+                cx.stop_propagation();
+                return;
+            },
+            Some(Clip::Paste) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.paste_text(&text, false, cx);
+                }
+                cx.stop_propagation();
+                return;
+            },
+            // Other Cmd shortcuts belong to the app.
+            None if m.platform => return,
+            None => {},
         }
         // Ctrl-held keystrokes may arrive without key_char.
         let single = (ks.key.chars().count() == 1).then_some(ks.key.as_str());
