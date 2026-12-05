@@ -59,7 +59,7 @@ path = "examples/term.rs"
 # All UI comes from the portix-ui kit; gpui is reached as `portix_ui::gpui`.
 [dependencies.portix-ui]
 git = "https://github.com/chimeramutate/portix-ui"
-rev = "1a1b71894951f96d44730c646da257cc8070f13f"
+rev = "dffda9422144182ae185b27a46ccf191b158e81e"
 
 [dependencies.base64]
 version = "0.22.0"
