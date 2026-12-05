@@ -123,6 +123,9 @@ pub struct TerminalView {
     exited: bool,
     /// Sanitized text of an unbracketed multi-line paste awaiting confirmation.
     pending_paste: Option<String>,
+    /// macOS: Option+key sends ESC + the key, as Meta, instead of the
+    /// character Option composes (Option+b would otherwise be "∫").
+    option_as_meta: bool,
     /// Set by zoom so the next layout resizes the PTY (new cell pixels) even
     /// when the grid dimensions come out the same.
     resize_pending: bool,
@@ -181,6 +184,7 @@ impl TerminalView {
             autoscrolling: false,
             exited: false,
             pending_paste: None,
+            option_as_meta: true,
             resize_pending: false,
             query: String::new(),
             matches: Vec::new(),
@@ -194,6 +198,10 @@ impl TerminalView {
 
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    pub fn set_option_as_meta(&mut self, on: bool) {
+        self.option_as_meta = on;
     }
 
     pub fn theme(&self) -> Theme {
@@ -412,9 +420,12 @@ impl TerminalView {
         }
         // Ctrl-held keystrokes may arrive without key_char.
         let single = (ks.key.chars().count() == 1).then_some(ks.key.as_str());
-        let key_char = ks.key_char.as_deref().or(single);
+        // Option+key on macOS: the key itself, not what Option composed.
+        let meta = m.alt && self.option_as_meta && cfg!(target_os = "macos");
+        let key_char = if meta { single } else { ks.key_char.as_deref().or(single) };
+        let alt = m.alt && (meta || !cfg!(target_os = "macos"));
         let app_cursor = self.mode().contains(TermMode::APP_CURSOR);
-        if let Some(bytes) = key_bytes(&ks.key, key_char, m.control, m.alt, m.shift, app_cursor) {
+        if let Some(bytes) = key_bytes(&ks.key, key_char, m.control, alt, m.shift, app_cursor) {
             self.send(bytes);
             cx.stop_propagation();
             cx.notify();
