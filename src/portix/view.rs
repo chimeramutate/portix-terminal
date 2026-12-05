@@ -376,6 +376,20 @@ impl TerminalView {
         self.session.write(bytes);
     }
 
+    /// Copies the selection, if there is one, as Copy in a menu does.
+    pub fn copy(&self, cx: &mut Context<'_, Self>) {
+        if let Some(s) = self.session.term().lock().selection_to_string() {
+            cx.write_to_clipboard(ClipboardItem::new_string(s));
+        }
+    }
+
+    /// Pastes the clipboard's text, as Paste in a menu does.
+    pub fn paste(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            self.paste_text(&text, false, cx);
+        }
+    }
+
     fn paste_text(&mut self, text: &str, confirmed: bool, cx: &mut Context<'_, Self>) {
         let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
         match paste(text, bracketed, confirmed) {
@@ -401,16 +415,12 @@ impl TerminalView {
         }
         match clip_key(&ks.key, m.control, m.shift, m.platform, cfg!(target_os = "macos")) {
             Some(Clip::Copy) => {
-                if let Some(s) = self.session.term().lock().selection_to_string() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(s));
-                }
+                self.copy(cx);
                 cx.stop_propagation();
                 return;
             },
             Some(Clip::Paste) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    self.paste_text(&text, false, cx);
-                }
+                self.paste(cx);
                 cx.stop_propagation();
                 return;
             },
