@@ -19,6 +19,7 @@ use crate::index::{Column, Side};
 use crate::portix::find::{self, clamp_font, font_change};
 pub use crate::portix::find::FindStatus;
 use crate::portix::keys::{Clip, clip_key, key_bytes};
+use crate::portix::log_level::{Level, log_level_spans};
 use crate::portix::mouse::{edge_scroll, selection_type, wheel_keys};
 use crate::portix::paste::{Paste, paste};
 use crate::portix::theme::{Theme, clamp_opacity};
@@ -126,6 +127,8 @@ pub struct TerminalView {
     /// macOS: Option+key sends ESC + the key, as Meta, instead of the
     /// character Option composes (Option+b would otherwise be "∫").
     option_as_meta: bool,
+    /// Color log-level words (ERROR, WARN, ...) the program left uncolored.
+    log_colors: bool,
     /// Set by zoom so the next layout resizes the PTY (new cell pixels) even
     /// when the grid dimensions come out the same.
     resize_pending: bool,
@@ -185,6 +188,7 @@ impl TerminalView {
             exited: false,
             pending_paste: None,
             option_as_meta: true,
+            log_colors: true,
             resize_pending: false,
             query: String::new(),
             matches: Vec::new(),
@@ -202,6 +206,13 @@ impl TerminalView {
 
     pub fn set_option_as_meta(&mut self, on: bool) {
         self.option_as_meta = on;
+    }
+
+    /// Colors ERROR, WARN, INFO and DEBUG words where the program did not
+    /// color them, in any program (less, vi, tail). On by default.
+    pub fn set_log_colors(&mut self, on: bool, cx: &mut Context<'_, Self>) {
+        self.log_colors = on;
+        cx.notify();
     }
 
     pub fn theme(&self) -> Theme {
@@ -619,6 +630,9 @@ impl TerminalView {
                 r.push((cell.c, cell.flags, fg, bg));
             }
         }
+        if self.log_colors {
+            self.color_log_levels(&mut rows);
+        }
         rows.iter()
             .map(|cells| {
                 div().flex().flex_none().h(self.cell_h).children(render_line(cells).into_iter().map(
@@ -648,6 +662,31 @@ impl TerminalView {
                 ))
             })
             .collect()
+    }
+
+    /// Recolors log-level words in cells still in the default colors: the
+    /// program did not color them, and they are not selected, under the
+    /// cursor or a find hit (those change fg or bg above).
+    fn color_log_levels(&self, rows: &mut [Vec<(char, Flags, Hsla, Hsla)>]) {
+        let default_fg = hsla(self.theme.rgb(256));
+        let mut text = String::new();
+        for cells in rows {
+            text.clear();
+            text.extend(cells.iter().map(|c| c.0));
+            for (range, level) in log_level_spans(&text) {
+                let fg = match level {
+                    Level::Error => hsla(self.theme.rgb(1)),
+                    Level::Warn => hsla(self.theme.rgb(3)),
+                    Level::Info => hsla(self.theme.rgb(12)),
+                    Level::Debug => default_fg.opacity(0.7),
+                };
+                for cell in &mut cells[range] {
+                    if cell.2 == default_fg && cell.3 == transparent_black() {
+                        cell.2 = fg;
+                    }
+                }
+            }
+        }
     }
 
     fn paste_bar(&self, text: &str, window: &Window, cx: &mut Context<'_, Self>) -> impl IntoElement {

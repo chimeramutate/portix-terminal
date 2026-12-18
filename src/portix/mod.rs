@@ -9,3 +9,4 @@ pub mod osc_cap;
 pub mod find;
 pub mod theme;
 pub mod mouse;
+pub mod log_level;
