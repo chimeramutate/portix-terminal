@@ -600,6 +600,9 @@ impl TerminalView {
         // Find hits are amber on every theme, light or dark.
         let amber: Hsla = rgb(ui::DARK.amber).into();
         let default_bg = hsla(self.theme.rgb(257));
+        let default_fg = hsla(self.theme.rgb(256));
+        // Dark text on the bright amber of the current hit, on any theme.
+        let hit_text = if self.theme.is_light() { default_fg } else { default_bg };
         for item in content.display_iter {
             let Ok(row) = usize::try_from(item.point.line.0 + content.display_offset as i32) else {
                 continue;
@@ -621,9 +624,11 @@ impl TerminalView {
             if bg == default_bg {
                 bg = transparent_black();
             }
+            // A hit sets its own text color too: the cell's may be swapped
+            // (less's highlight, a selection) and vanish on the amber.
             match visible.iter().find(|(m, _)| m.contains(&item.point)) {
-                Some((_, true)) => (fg, bg) = (hsla(self.theme.rgb(257)), amber),
-                Some((_, false)) => bg = amber.opacity(0.35),
+                Some((_, true)) => (fg, bg) = (hit_text, amber),
+                Some((_, false)) => (fg, bg) = (default_fg, amber.opacity(0.35)),
                 None => {},
             }
             if let Some(r) = rows.get_mut(row) {
